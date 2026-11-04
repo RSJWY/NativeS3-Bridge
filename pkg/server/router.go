@@ -14,6 +14,7 @@ import (
 	"github.com/RSJWY/NativeS3-Bridge/pkg/auth"
 	"github.com/RSJWY/NativeS3-Bridge/pkg/config"
 	"github.com/RSJWY/NativeS3-Bridge/pkg/handlers"
+	"github.com/RSJWY/NativeS3-Bridge/pkg/ping"
 	"github.com/RSJWY/NativeS3-Bridge/pkg/quota"
 	"github.com/RSJWY/NativeS3-Bridge/pkg/storage"
 )
@@ -75,7 +76,11 @@ func (r *Router) handler() http.Handler {
 	for i := len(r.chain) - 1; i >= 0; i-- {
 		h = r.chain[i](h)
 	}
-	return h
+	// 探活端点挂在整条中间件链之外:签名、限流、配额、访问日志都不应挡住或记录
+	// 外部拨测(uptime kuma)的 GET /ping,拨测流量也不进 request_stats。
+	// S3 语义因此让位:名为 "ping" 的 bucket,其 GET/HEAD(列对象/HeadBucket)
+	// 被该路径遮蔽;PUT/DELETE 建删 bucket 及对象读写不受影响。
+	return ping.Middleware(h)
 }
 
 // SetTelemetryRecorder 把节点级遥测计数器下发到对象/分片处理器。

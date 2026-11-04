@@ -21,6 +21,7 @@ import (
 	"gorm.io/gorm/clause"
 
 	"github.com/RSJWY/NativeS3-Bridge/pkg/controlproto"
+	"github.com/RSJWY/NativeS3-Bridge/pkg/ping"
 )
 
 // DefaultHeartbeatInterval is how often nodes are expected to send heartbeats.
@@ -133,6 +134,10 @@ func (s *TransportServer) heartbeatPersistInterval() time.Duration {
 // Handler returns the HTTP handler exposing /register, /agent, and /renew.
 func (s *TransportServer) Handler() http.Handler {
 	mux := http.NewServeMux()
+	// 控制面端口的拨测端点:该端口往往是面板唯一直接暴露公网的入口,uptime kuma
+	// 探 GET /ping 可确认端口可达。不需要客户端证书,固定应答不泄露任何信息,
+	// 也不影响 /register /agent /renew 的认证语义。
+	mux.HandleFunc(ping.Path, ping.Handler)
 	mux.HandleFunc("/register", s.handleRegister)
 	mux.HandleFunc("/agent", s.handleAgent)
 	mux.HandleFunc("/renew", s.handleRenew)

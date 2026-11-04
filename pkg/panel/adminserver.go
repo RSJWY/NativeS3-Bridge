@@ -14,6 +14,7 @@ import (
 
 	"github.com/RSJWY/NativeS3-Bridge/pkg/config"
 	"github.com/RSJWY/NativeS3-Bridge/pkg/logging"
+	"github.com/RSJWY/NativeS3-Bridge/pkg/ping"
 	"github.com/RSJWY/NativeS3-Bridge/pkg/webadmin"
 	"github.com/RSJWY/NativeS3-Bridge/pkg/webadmin/ui"
 )
@@ -60,6 +61,10 @@ func NewAdminServer(deps AdminServerDeps) (*AdminServer, error) {
 	// 遥测过期口径与离线判定一致:heartbeat_interval * offline_multiplier。
 	adminAPI.SetTelemetryExpiry(deps.Config.HeartbeatInterval * time.Duration(deps.Config.OfflineMultiplier))
 	adminAPI.SetAdminEventBus(deps.Events)
+
+	// 外部拨测(uptime kuma)的判活端点:GET /ping 固定回 "pong",配关键字校验
+	// 可确认是本面板应答而不是占着端口的其他服务。免认证、无状态、不触碰 DB。
+	mux.HandleFunc(ping.Path, ping.Handler)
 
 	// Auth endpoints (login/logout/settings) reuse the webadmin handlers.
 	mux.HandleFunc("/api/admin/auth-settings", authenticator.AuthSettings)

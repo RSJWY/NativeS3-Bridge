@@ -125,13 +125,33 @@ S3 SigV4 会把 HTTP method 纳入签名。Nginx 的代理缓存配置可能把�
 
 ## 运维端点与监控
 
-容器 healthcheck 的真实现状：
+### HTTP 拨测端点（ping/pong）
+
+panel 与 node 的每个 HTTP 监听器都提供免认证的 `GET /ping`，固定返回 200 与纯文本 `pong`：
+
+| 监听器 | 默认地址 | 探测 URL | 说明 |
+|---|---|---|---|
+| panel admin | `127.0.0.1:9001` | `/ping` | 无需登录会话 |
+| panel 节点控制面 | `0.0.0.0:9443` | `/ping` | 无需客户端证书，适合从公网直接探测面板可达性 |
+| node S3 | `0.0.0.0:9000` | `/ping` | 在 S3 认证/限流/配额链之外直接应答，不产生 S3 访问日志 |
+
+该端点无状态、不触碰数据库，即使数据库或认证栈异常也持续应答，语义是进程级 liveness。`HEAD /ping` 同样可用。
+
+uptime kuma 配置建议：
+
+- 监控类型选 **HTTP(s) - Keyword**，URL 填上表任一 `/ping`，关键字填 `pong`（校验响应体，能区分"确实是本服务在应答"和"碰巧占着端口的其他进程"）。
+- interval 建议 ≥20s，重试次数 ≥2，吸收瞬时网络抖动。
+- 控制面 9443 与自签/内部 CA 证书的端口，在 uptime kuma 里勾选"忽略 TLS/证书错误"。
+
+注意：node S3 数据面上 `GET/HEAD /ping` 被探活端点占用，名为 `ping` 的 bucket 无法列对象/HeadBucket（建删 bucket 与对象读写不受影响）；避免创建名为 `ping` 的 bucket。
+
+### 容器 healthcheck 的真实现状
 
 - panel Compose 使用 `panel -check-config`。该检查会读取主密钥和在线 CA 并校验配置字段，但不是请求级 liveness/readiness 探针，也不能替代完整启动检查。
 - node Compose 使用 `node -health`。该探测会对已配置的 S3 listener 发起真实请求，属于进程级 liveness 信号。
-- node `-health` 每次探测都是一次匿名 `GET /`，网关会按预期返回 403 并记录一条 `s3 auth denied reason=credentials_required` WARN（默认每 30s 一条）。这是健康检查的正常副产物，不是认证故障；真正的客户端认证失败看 `reason=verify_failed` 等非 `credentials_required` 的行。
+- node `-health` 每次探测都是一次匿名 `GET /`，网关会按预期返回 403 并记录一条 `s3 auth denied reason=credentials_required` WARN（默认每 30s 一条）。这是健康检查的正常副产物，不是认证故障；真正的客户端认证失败看 `reason=verify_failed` 等非 `credentials_required` 的行。容器 healthcheck 改用 `GET /ping` 可以避免这条日志噪音。
 
-不要按旧单体 README 暴露 `/healthz`、`/readyz` 或 `/metrics`；当前 panel 管理服务器没有注册这些旧端点。
+不要按旧单体 README 暴露 `/healthz`、`/readyz` 或 `/metrics`；当前 panel 管理服务器没有注册这些旧端点（外部拨测一律用 `/ping`）。
 
 除 healthcheck 外，生产监控还应覆盖：
 

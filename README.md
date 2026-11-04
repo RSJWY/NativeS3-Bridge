@@ -120,6 +120,8 @@ cp -n configs/node.example.yaml configs/node.yaml
 | panel agent | `0.0.0.0:9443` | node 首次注册和 mTLS WebSocket |
 | node S3 | `0.0.0.0:9000` | AWS CLI、SDK 和 HTTP 客户端 |
 
+三个监听器都提供免认证的 `GET /ping`，固定返回 200 `pong`，供 uptime kuma 等外部拨测判活（无需凭据；node S3 面的 `GET/HEAD /ping` 被保留，勿建名为 `ping` 的 bucket）。uptime kuma 配置见[公网部署文档](docs/public-deployment.md)。
+
 ## 配置
 
 全部字段及注释见 [configs/panel.example.yaml](configs/panel.example.yaml) 和 [configs/node.example.yaml](configs/node.example.yaml)，启动前用 `-check-config` 校验。要点：
