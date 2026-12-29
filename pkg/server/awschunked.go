@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/RSJWY/NativeS3-Bridge/pkg/auth"
 	"github.com/RSJWY/NativeS3-Bridge/pkg/awschunked"
 	"github.com/RSJWY/NativeS3-Bridge/pkg/handlers"
 )
@@ -34,13 +35,47 @@ func AwsChunked(next http.Handler) http.Handler {
 		}
 		declared, err := declaredDecodedLength(r)
 		if err != nil {
+			// The body has not been consumed; close it and ask the server to
+			// close the connection so keep-alive framing cannot get out of sync.
+			w.Header().Set("Connection", "close")
+			if r.Body != nil {
+				_ = r.Body.Close()
+			}
 			handlers.WriteS3Error(w, "InvalidArgument", http.StatusBadRequest, r.URL.Path)
 			return
 		}
-		algos := trailerAlgorithms(r)
-		r.Body = awschunked.NewReadCloser(r.Body, declared, algos)
+		payloadHash := r.Header.Get("x-amz-content-sha256")
+		cfg := awschunked.Config{
+			ExpectedSize:      declared,
+			TrailerAlgorithms: trailerAlgorithms(r),
+			AllowTrailers:     true,
+		}
+		switch payloadHash {
+		case "STREAMING-AWS4-HMAC-SHA256-PAYLOAD":
+			cfg.AllowTrailers = false
+			cfg.Signer = streamingSigner(r)
+		case "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER":
+			cfg.Signer = streamingSigner(r)
+			cfg.VerifyTrailerSignature = true
+		}
+		if (payloadHash == "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" || payloadHash == "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER") && cfg.Signer == nil {
+			w.Header().Set("Connection", "close")
+			if r.Body != nil {
+				_ = r.Body.Close()
+			}
+			handlers.WriteS3ErrorWithMessage(w, "NotImplemented", http.StatusNotImplemented, r.URL.Path,
+				"signed aws-chunked streaming requires SigV4 header authentication with a verifiable signing key")
+			return
+		}
+		r.Body = awschunked.NewReadCloserWithConfig(r.Body, cfg)
 		if declared >= 0 {
 			r.ContentLength = declared
+		} else {
+			// The HTTP Content-Length describes the encoded frame, never the
+			// decoded object. Mark the decoded length unknown so the quota
+			// layer spools and counts the decoded bytes instead of trusting
+			// the wire length as the object size.
+			r.ContentLength = -1
 		}
 		r.Header.Set("Content-Encoding", stripAwsChunkedEncoding(r.Header.Get("Content-Encoding")))
 		next.ServeHTTP(w, r)
@@ -66,11 +101,26 @@ func isAwsChunkedRequest(r *http.Request) bool {
 	return false
 }
 
+// streamingSigner builds the SigV4 chained-signature verifier from the
+// material stored by Auth after the seed request signature was verified.
+func streamingSigner(r *http.Request) *awschunked.Signer {
+	streaming, ok := auth.StreamingAuthFromContext(r.Context())
+	if !ok {
+		return nil
+	}
+	return &awschunked.Signer{
+		Key:               streaming.SigningKey,
+		AmzDate:           streaming.AmzDate,
+		Scope:             streaming.Scope,
+		PreviousSignature: streaming.SeedSignature,
+	}
+}
+
 // trailerAlgorithms 解析 x-amz-trailer 头,返回需要校验的算法集合。
 //
 // 只保留 x-amz-checksum-* 形式的名称;Reader 内部会再过滤一次无法识别的算法。
 func trailerAlgorithms(r *http.Request) []string {
-	raw := r.Header.Get("x-amz-trailer")
+	raw := strings.Join(r.Header.Values("x-amz-trailer"), ",")
 	if raw == "" {
 		return nil
 	}

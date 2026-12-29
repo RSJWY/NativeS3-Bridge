@@ -63,3 +63,15 @@ func hasV2PresignQuery(r *http.Request) bool {
 	q := r.URL.Query()
 	return q.Get("AWSAccessKeyId") != "" && q.Get("Expires") != "" && q.Get("Signature") != ""
 }
+
+// VerifyStreaming exposes SigV4 signed-streaming material for header-signed
+// v4 requests. Other schemes (v2, presigned) have no chunk-signing key.
+func (a *MultiSchemeAuthenticator) VerifyStreaming(r *http.Request) (*Identity, *StreamingAuth, error) {
+	if strings.HasPrefix(r.Header.Get("Authorization"), Algorithm+" ") && !HasPresignQuery(r) {
+		if streaming, ok := a.v4.(StreamingAuthenticator); ok {
+			return streaming.VerifyStreaming(r)
+		}
+	}
+	identity, err := a.Verify(r)
+	return identity, nil, err
+}

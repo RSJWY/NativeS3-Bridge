@@ -12,6 +12,7 @@ import (
 
 	"github.com/RSJWY/NativeS3-Bridge/pkg/auth"
 	"github.com/RSJWY/NativeS3-Bridge/pkg/awschunked"
+	"github.com/RSJWY/NativeS3-Bridge/pkg/checksum"
 	"github.com/RSJWY/NativeS3-Bridge/pkg/hooks"
 	"github.com/RSJWY/NativeS3-Bridge/pkg/quota"
 	"github.com/RSJWY/NativeS3-Bridge/pkg/storage"
@@ -45,7 +46,12 @@ func (h *MultipartHandler) SetTelemetryRecorder(recorder TelemetryRecorder) {
 }
 
 func (h *MultipartHandler) Create(w http.ResponseWriter, r *http.Request, bucket, key string) {
-	uploadID, err := h.store.Create(bucket, key, r.Header.Get("Content-Type"), extractUserMetadata(r.Header), parseTaggingHeader(r.Header.Get("x-amz-tagging")))
+	algorithm, checksumType, err := parseMultipartChecksumRequest(r)
+	if err != nil {
+		writeMultipartStorageError(w, err, r.URL.Path)
+		return
+	}
+	uploadID, err := h.store.CreateWithChecksum(bucket, key, r.Header.Get("Content-Type"), extractUserMetadata(r.Header), parseTaggingHeader(r.Header.Get("x-amz-tagging")), string(algorithm), checksumType)
 	if err != nil {
 		writeMultipartStorageError(w, err, r.URL.Path)
 		return
@@ -59,6 +65,11 @@ func (h *MultipartHandler) Create(w http.ResponseWriter, r *http.Request, bucket
 }
 
 func (h *MultipartHandler) UploadPart(w http.ResponseWriter, r *http.Request, bucket, key string) {
+	if IsCopyRequest(r) {
+		WriteS3ErrorWithMessage(w, "NotImplemented", http.StatusNotImplemented, r.URL.Path,
+			"UploadPartCopy is not implemented")
+		return
+	}
 	partNumber, err := strconv.Atoi(r.URL.Query().Get("partNumber"))
 	if err != nil {
 		WriteS3Error(w, "InvalidArgument", http.StatusBadRequest, r.URL.Path)
@@ -69,13 +80,21 @@ func (h *MultipartHandler) UploadPart(w http.ResponseWriter, r *http.Request, bu
 		writeMultipartStorageError(w, err, r.URL.Path)
 		return
 	}
-	etag, err := h.store.UploadPart(uploadID, partNumber, r.Body)
+	requestedChecksum, err := parseChecksumRequest(r)
+	if err != nil {
+		writeMultipartStorageError(w, err, r.URL.Path)
+		return
+	}
+	etag, checksumValue, err := h.store.UploadPartWithChecksum(uploadID, partNumber, r.Body, string(requestedChecksum.Algorithm), requestedChecksum.Value)
 	if err != nil {
 		writeMultipartStorageError(w, err, r.URL.Path)
 		return
 	}
 	SetStandardHeaders(w)
 	w.Header().Set("ETag", quoteETag(etag))
+	if requestedChecksum.Algorithm != "" && checksumValue != "" {
+		w.Header().Set(requestedChecksum.Algorithm.HeaderName(), checksumValue)
+	}
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -89,7 +108,23 @@ func (h *MultipartHandler) Complete(w http.ResponseWriter, r *http.Request, buck
 	}
 	parts := make([]storage.CompletedPart, 0, len(req.Parts))
 	for _, part := range req.Parts {
-		parts = append(parts, storage.CompletedPart{PartNumber: part.PartNumber, ETag: part.ETag})
+		completed := storage.CompletedPart{PartNumber: part.PartNumber, ETag: part.ETag}
+		for algorithm, value := range part.checksums() {
+			algo, ok := checksum.ParseAlgorithm(algorithm)
+			if !ok {
+				writeMultipartStorageError(w, checksum.ErrUnsupportedAlgorithm, r.URL.Path)
+				return
+			}
+			if _, err := algo.Decode(value); err != nil {
+				writeMultipartStorageError(w, storage.ErrInvalidDigest, r.URL.Path)
+				return
+			}
+			if completed.Checksums == nil {
+				completed.Checksums = map[string]string{}
+			}
+			completed.Checksums[string(algo)] = value
+		}
+		parts = append(parts, completed)
 	}
 	uploadID := r.URL.Query().Get("uploadId")
 	if err := h.store.ValidateTarget(uploadID, bucket, key); err != nil {
@@ -157,13 +192,27 @@ func (h *MultipartHandler) Complete(w http.ResponseWriter, r *http.Request, buck
 		}
 		settled = true
 	}
-	WriteXML(w, http.StatusOK, completeMultipartUploadResult{
-		XMLNS:    "http://s3.amazonaws.com/doc/2006-03-01/",
-		Location: r.URL.Path,
-		Bucket:   bucket,
-		Key:      key,
-		ETag:     quoteETag(info.ETag),
-	})
+	result := completeMultipartUploadResult{
+		XMLNS:        "http://s3.amazonaws.com/doc/2006-03-01/",
+		Location:     r.URL.Path,
+		Bucket:       bucket,
+		Key:          key,
+		ETag:         quoteETag(info.ETag),
+		ChecksumType: info.ChecksumType,
+	}
+	switch checksum.Algorithm(info.ChecksumAlgorithm) {
+	case checksum.CRC32:
+		result.ChecksumCRC32 = info.ChecksumValue
+	case checksum.CRC32C:
+		result.ChecksumCRC32C = info.ChecksumValue
+	case checksum.CRC64NVME:
+		result.ChecksumCRC64NVME = info.ChecksumValue
+	case checksum.SHA1:
+		result.ChecksumSHA1 = info.ChecksumValue
+	case checksum.SHA256:
+		result.ChecksumSHA256 = info.ChecksumValue
+	}
+	WriteXML(w, http.StatusOK, result)
 	if reservation == nil {
 		h.commitUsage(r, info.Size, quota.OpPut)
 	}
@@ -197,12 +246,25 @@ func (h *MultipartHandler) ListParts(w http.ResponseWriter, r *http.Request, buc
 	}
 	respParts := make([]listPartItem, 0, len(parts))
 	for _, part := range parts {
-		respParts = append(respParts, listPartItem{
+		item := listPartItem{
 			PartNumber:   part.PartNumber,
 			LastModified: formatS3Time(part.LastModified),
 			ETag:         quoteETag(part.ETag),
 			Size:         part.Size,
-		})
+		}
+		switch checksum.Algorithm(part.ChecksumAlgorithm) {
+		case checksum.CRC32:
+			item.ChecksumCRC32 = part.ChecksumValue
+		case checksum.CRC32C:
+			item.ChecksumCRC32C = part.ChecksumValue
+		case checksum.CRC64NVME:
+			item.ChecksumCRC64NVME = part.ChecksumValue
+		case checksum.SHA1:
+			item.ChecksumSHA1 = part.ChecksumValue
+		case checksum.SHA256:
+			item.ChecksumSHA256 = part.ChecksumValue
+		}
+		respParts = append(respParts, item)
 	}
 	WriteXML(w, http.StatusOK, listPartsResult{
 		XMLNS:    "http://s3.amazonaws.com/doc/2006-03-01/",
@@ -270,7 +332,16 @@ func (h *MultipartHandler) emitObjectCreated(r *http.Request, bucket, key string
 }
 
 func writeMultipartStorageError(w http.ResponseWriter, err error, resource string) {
+	var headerErr *s3HeaderError
+	if errors.As(err, &headerErr) {
+		WriteS3ErrorWithMessage(w, headerErr.code, headerErr.status, resource, headerErr.message)
+		return
+	}
 	switch {
+	case errors.Is(err, checksum.ErrUnsupportedAlgorithm):
+		WriteS3Error(w, "InvalidRequest", http.StatusBadRequest, resource)
+	case errors.Is(err, storage.ErrChecksumAlgorithmMismatch), errors.Is(err, storage.ErrInvalidRequest):
+		WriteS3Error(w, "InvalidRequest", http.StatusBadRequest, resource)
 	case errors.Is(err, storage.ErrNoSuchUpload):
 		WriteS3Error(w, "NoSuchUpload", http.StatusNotFound, resource)
 	case errors.Is(err, storage.ErrInvalidPartNumber):
@@ -322,17 +393,49 @@ type completeMultipartUploadRequest struct {
 }
 
 type completedPartRequest struct {
-	PartNumber int    `xml:"PartNumber"`
-	ETag       string `xml:"ETag"`
+	PartNumber        int    `xml:"PartNumber"`
+	ETag              string `xml:"ETag"`
+	ChecksumCRC32     string `xml:"ChecksumCRC32"`
+	ChecksumCRC32C    string `xml:"ChecksumCRC32C"`
+	ChecksumCRC64NVME string `xml:"ChecksumCRC64NVME"`
+	ChecksumSHA1      string `xml:"ChecksumSHA1"`
+	ChecksumSHA256    string `xml:"ChecksumSHA256"`
+}
+
+// checksums returns the non-empty checksum elements declared for this part.
+func (p completedPartRequest) checksums() map[string]string {
+	out := map[string]string{}
+	if p.ChecksumCRC32 != "" {
+		out[string(checksum.CRC32)] = p.ChecksumCRC32
+	}
+	if p.ChecksumCRC32C != "" {
+		out[string(checksum.CRC32C)] = p.ChecksumCRC32C
+	}
+	if p.ChecksumCRC64NVME != "" {
+		out[string(checksum.CRC64NVME)] = p.ChecksumCRC64NVME
+	}
+	if p.ChecksumSHA1 != "" {
+		out[string(checksum.SHA1)] = p.ChecksumSHA1
+	}
+	if p.ChecksumSHA256 != "" {
+		out[string(checksum.SHA256)] = p.ChecksumSHA256
+	}
+	return out
 }
 
 type completeMultipartUploadResult struct {
-	XMLName  xml.Name `xml:"CompleteMultipartUploadResult"`
-	XMLNS    string   `xml:"xmlns,attr"`
-	Location string   `xml:"Location"`
-	Bucket   string   `xml:"Bucket"`
-	Key      string   `xml:"Key"`
-	ETag     string   `xml:"ETag"`
+	XMLName           xml.Name `xml:"CompleteMultipartUploadResult"`
+	XMLNS             string   `xml:"xmlns,attr"`
+	Location          string   `xml:"Location"`
+	Bucket            string   `xml:"Bucket"`
+	Key               string   `xml:"Key"`
+	ETag              string   `xml:"ETag"`
+	ChecksumCRC32     string   `xml:"ChecksumCRC32,omitempty"`
+	ChecksumCRC32C    string   `xml:"ChecksumCRC32C,omitempty"`
+	ChecksumCRC64NVME string   `xml:"ChecksumCRC64NVME,omitempty"`
+	ChecksumSHA1      string   `xml:"ChecksumSHA1,omitempty"`
+	ChecksumSHA256    string   `xml:"ChecksumSHA256,omitempty"`
+	ChecksumType      string   `xml:"ChecksumType,omitempty"`
 }
 
 type listPartsResult struct {
@@ -345,10 +448,15 @@ type listPartsResult struct {
 }
 
 type listPartItem struct {
-	PartNumber   int    `xml:"PartNumber"`
-	LastModified string `xml:"LastModified"`
-	ETag         string `xml:"ETag"`
-	Size         int64  `xml:"Size"`
+	PartNumber        int    `xml:"PartNumber"`
+	LastModified      string `xml:"LastModified"`
+	ETag              string `xml:"ETag"`
+	Size              int64  `xml:"Size"`
+	ChecksumCRC32     string `xml:"ChecksumCRC32,omitempty"`
+	ChecksumCRC32C    string `xml:"ChecksumCRC32C,omitempty"`
+	ChecksumCRC64NVME string `xml:"ChecksumCRC64NVME,omitempty"`
+	ChecksumSHA1      string `xml:"ChecksumSHA1,omitempty"`
+	ChecksumSHA256    string `xml:"ChecksumSHA256,omitempty"`
 }
 
 type listMultipartUploadsResult struct {

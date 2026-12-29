@@ -3,6 +3,7 @@ package handlers
 import (
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/RSJWY/NativeS3-Bridge/pkg/auth"
+	"github.com/RSJWY/NativeS3-Bridge/pkg/checksum"
 	"github.com/RSJWY/NativeS3-Bridge/pkg/hooks"
 	"github.com/RSJWY/NativeS3-Bridge/pkg/quota"
 	"github.com/RSJWY/NativeS3-Bridge/pkg/storage"
@@ -40,6 +42,11 @@ func (h *ObjectHandler) Copy(w http.ResponseWriter, r *http.Request, bucket, key
 		WriteS3Error(w, "InvalidArgument", http.StatusBadRequest, r.URL.Path)
 		return
 	}
+	copyChecksum, err := parseCopyChecksumRequest(r)
+	if err != nil {
+		writeStorageError(w, err, r.URL.Path)
+		return
+	}
 
 	srcInfo, err := h.backend.HeadObject(srcBucket, srcKey)
 	if err != nil {
@@ -64,11 +71,19 @@ func (h *ObjectHandler) Copy(w http.ResponseWriter, r *http.Request, bucket, key
 	settled := false
 	replacedBytes := int64(0)
 	replaced := false
+	var current *storage.ObjectInfo
 	if existing, headErr := h.backend.HeadObject(bucket, key); headErr == nil {
 		replacedBytes = existing.Size
 		replaced = true
+		current = &existing
 	} else if !errors.Is(headErr, storage.ErrNoSuchKey) && !errors.Is(headErr, storage.ErrNoSuchBucket) {
 		writeStorageError(w, headErr, r.URL.Path)
+		return
+	}
+	// Copy is a PUT against the destination key; honor the same conditional
+	// headers while holding the destination key lock.
+	if outcome := evaluateConditions(r, current, http.MethodPut); outcome != conditionProceed {
+		writeConditionOutcome(w, r, current, outcome)
 		return
 	}
 	reserveBytes := srcInfo.Size - replacedBytes
@@ -114,11 +129,20 @@ func (h *ObjectHandler) Copy(w http.ResponseWriter, r *http.Request, bucket, key
 	}
 	defer rc.Close()
 
+	putOptions := storage.PutObjectOptions{ContentType: contentType, Metadata: metadata}
+	if copyChecksum.Algorithm != "" {
+		putOptions.ChecksumAlgorithm = string(copyChecksum.Algorithm)
+		putOptions.ChecksumValue = copyChecksum.Value
+	}
 	var info storage.ObjectInfo
 	if backend, ok := h.backend.(interface {
 		PutObjectWithOptions(string, string, io.Reader, storage.PutObjectOptions) (storage.ObjectInfo, error)
 	}); ok {
-		info, err = backend.PutObjectWithOptions(bucket, key, rc, storage.PutObjectOptions{ContentType: contentType, Metadata: metadata})
+		info, err = backend.PutObjectWithOptions(bucket, key, rc, putOptions)
+	} else if copyChecksum.Algorithm != "" {
+		WriteS3ErrorWithMessage(w, "NotImplemented", http.StatusNotImplemented, r.URL.Path,
+			"CopyObject with a checksum algorithm is not supported by this backend")
+		return
 	} else {
 		info, err = h.backend.PutObject(bucket, key, rc, contentType)
 	}
@@ -155,10 +179,24 @@ func (h *ObjectHandler) Copy(w http.ResponseWriter, r *http.Request, bucket, key
 		h.commitUsage(r, info.Size, quota.OpPut)
 	}
 	h.emitObjectEvent(r, hooks.ObjectCreated, bucket, key, info)
-	WriteXML(w, http.StatusOK, copyObjectResult{
+	result := copyObjectResult{
 		ETag:         quoteETag(info.ETag),
 		LastModified: formatS3Time(info.LastModified),
-	})
+		ChecksumType: info.ChecksumType,
+	}
+	switch checksum.Algorithm(info.ChecksumAlgorithm) {
+	case checksum.CRC32:
+		result.ChecksumCRC32 = info.ChecksumValue
+	case checksum.CRC32C:
+		result.ChecksumCRC32C = info.ChecksumValue
+	case checksum.CRC64NVME:
+		result.ChecksumCRC64NVME = info.ChecksumValue
+	case checksum.SHA1:
+		result.ChecksumSHA1 = info.ChecksumValue
+	case checksum.SHA256:
+		result.ChecksumSHA256 = info.ChecksumValue
+	}
+	WriteXML(w, http.StatusOK, result)
 }
 
 // DeleteObjects implements POST /{bucket}?delete (multi-object delete).
@@ -256,9 +294,41 @@ func deleteErrorCode(err error) string {
 }
 
 type copyObjectResult struct {
-	XMLName      xml.Name `xml:"CopyObjectResult"`
-	ETag         string   `xml:"ETag"`
-	LastModified string   `xml:"LastModified"`
+	XMLName           xml.Name `xml:"CopyObjectResult"`
+	ETag              string   `xml:"ETag"`
+	LastModified      string   `xml:"LastModified"`
+	ChecksumCRC32     string   `xml:"ChecksumCRC32,omitempty"`
+	ChecksumCRC32C    string   `xml:"ChecksumCRC32C,omitempty"`
+	ChecksumCRC64NVME string   `xml:"ChecksumCRC64NVME,omitempty"`
+	ChecksumSHA1      string   `xml:"ChecksumSHA1,omitempty"`
+	ChecksumSHA256    string   `xml:"ChecksumSHA256,omitempty"`
+	ChecksumType      string   `xml:"ChecksumType,omitempty"`
+}
+
+// parseCopyChecksumRequest parses CopyObject's checksum headers. CopyObject
+// names the algorithm header x-amz-checksum-algorithm (not the SDK header used
+// by PutObject), so both spellings are accepted here.
+func parseCopyChecksumRequest(r *http.Request) (checksumRequest, error) {
+	requested, err := parseChecksumRequest(r)
+	if err != nil {
+		return requested, err
+	}
+	if raw := strings.TrimSpace(r.Header.Get("x-amz-checksum-algorithm")); raw != "" {
+		parsed, ok := checksum.ParseAlgorithm(raw)
+		if !ok {
+			return requested, newInvalidRequestError(fmt.Sprintf("Unsupported checksum algorithm %q", raw))
+		}
+		if requested.Algorithm != "" && requested.Algorithm != parsed {
+			return requested, newInvalidRequestError("Conflicting checksum algorithm headers")
+		}
+		requested.Algorithm = parsed
+	}
+	if raw := strings.TrimSpace(r.Header.Get("x-amz-checksum-type")); raw != "" {
+		if !strings.EqualFold(raw, checksum.TypeFullObject) {
+			return requested, newInvalidRequestError("CopyObject only supports checksum type FULL_OBJECT")
+		}
+	}
+	return requested, nil
 }
 
 type deleteRequest struct {

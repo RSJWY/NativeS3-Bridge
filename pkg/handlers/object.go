@@ -15,6 +15,7 @@ import (
 
 	"github.com/RSJWY/NativeS3-Bridge/pkg/auth"
 	"github.com/RSJWY/NativeS3-Bridge/pkg/awschunked"
+	"github.com/RSJWY/NativeS3-Bridge/pkg/checksum"
 	"github.com/RSJWY/NativeS3-Bridge/pkg/hooks"
 	"github.com/RSJWY/NativeS3-Bridge/pkg/quota"
 	"github.com/RSJWY/NativeS3-Bridge/pkg/storage"
@@ -65,7 +66,24 @@ func (h *ObjectHandler) Put(w http.ResponseWriter, r *http.Request, bucket, key 
 	// native writes; the key shard keeps same-key head/write/accounting atomic.
 	unlock := lockTelemetryObject(h.telemetry, bucket, key)
 	defer unlock()
-	reservation, replacedBytes, replaced, ok := h.reserveDeclaredWrite(w, r, bucket, key)
+
+	// The conditional check, quota accounting and the actual object write all
+	// happen while holding the per-key lock, so a concurrent writer cannot
+	// change the ETag between the check and the mutation.
+	existing, exists, ok := h.lookupExisting(w, r, bucket, key)
+	if !ok {
+		return
+	}
+	var current *storage.ObjectInfo
+	if exists {
+		current = &existing
+	}
+	if outcome := evaluateConditions(r, current, http.MethodPut); outcome != conditionProceed {
+		writeConditionOutcome(w, r, current, outcome)
+		return
+	}
+
+	reservation, replacedBytes, replaced, ok := h.reserveDeclaredWrite(w, r, existing.Size, exists)
 	if !ok {
 		return
 	}
@@ -114,6 +132,7 @@ func (h *ObjectHandler) Put(w http.ResponseWriter, r *http.Request, bucket, key 
 	}
 	SetStandardHeaders(w)
 	w.Header().Set("ETag", quoteETag(info.ETag))
+	writePutChecksumHeaders(w, info)
 	w.WriteHeader(http.StatusOK)
 	if reservation == nil {
 		h.commitUsage(r, info.Size, quota.OpPut)
@@ -121,19 +140,26 @@ func (h *ObjectHandler) Put(w http.ResponseWriter, r *http.Request, bucket, key 
 	h.emitObjectEvent(r, hooks.ObjectCreated, bucket, key, info)
 }
 
-// reserveDeclaredWrite 预留配额并返回被覆盖对象的旧大小与是否已存在。无配额
-// 管理器时跳过预留,但遥测计数器仍需要覆盖信息,此时单独补一次 Head。
-func (h *ObjectHandler) reserveDeclaredWrite(w http.ResponseWriter, r *http.Request, bucket, key string) (*quota.Reservation, int64, bool, bool) {
+// lookupExisting reads the current object under the per-key lock. A missing
+// key (or bucket, which standalone mode auto-creates) is reported as
+// exists=false with ok=true. ok=false means an error response was written.
+func (h *ObjectHandler) lookupExisting(w http.ResponseWriter, r *http.Request, bucket, key string) (storage.ObjectInfo, bool, bool) {
+	existing, err := h.backend.HeadObject(bucket, key)
+	if err == nil {
+		return existing, true, true
+	}
+	if errors.Is(err, storage.ErrNoSuchKey) || errors.Is(err, storage.ErrNoSuchBucket) {
+		return storage.ObjectInfo{}, false, true
+	}
+	writeStorageError(w, err, r.URL.Path)
+	return storage.ObjectInfo{}, false, false
+}
+
+// reserveDeclaredWrite reserves quota for the incoming object using the
+// already-observed current object size. Caller holds the per-key lock.
+func (h *ObjectHandler) reserveDeclaredWrite(w http.ResponseWriter, r *http.Request, replacedBytes int64, replaced bool) (*quota.Reservation, int64, bool, bool) {
 	if h.quota == nil {
-		// standalone 路径不做预留;只有注入了遥测计数器才需要覆盖信息。
-		if h.telemetry == nil {
-			return nil, 0, false, true
-		}
-		replaced, replacedSize, ok := h.headExisting(w, r, bucket, key)
-		if !ok {
-			return nil, 0, false, false
-		}
-		return nil, replacedSize, replaced, true
+		return nil, replacedBytes, replaced, true
 	}
 	id, ok := auth.IdentityFromContext(r.Context())
 	if !ok || id == nil || auth.IsAnonymous(id) {
@@ -143,10 +169,6 @@ func (h *ObjectHandler) reserveDeclaredWrite(w http.ResponseWriter, r *http.Requ
 	declared, ok := quota.DeclaredSizeFromContext(r.Context())
 	if !ok || declared < 0 {
 		WriteS3Error(w, "InvalidArgument", http.StatusBadRequest, r.URL.Path)
-		return nil, 0, false, false
-	}
-	replaced, replacedBytes, ok := h.headExisting(w, r, bucket, key)
-	if !ok {
 		return nil, 0, false, false
 	}
 	reserveBytes := declared - replacedBytes
@@ -165,32 +187,37 @@ func (h *ObjectHandler) reserveDeclaredWrite(w http.ResponseWriter, r *http.Requ
 	return reservation, replacedBytes, replaced, true
 }
 
-// headExisting 探测对象当前是否已存在及其大小。ok=false 表示探测失败且错误
-// 响应已写出,调用方必须立即返回。
-func (h *ObjectHandler) headExisting(w http.ResponseWriter, r *http.Request, bucket, key string) (existed bool, size int64, ok bool) {
-	existing, err := h.backend.HeadObject(bucket, key)
-	if err == nil {
-		return true, existing.Size, true
-	}
-	if errors.Is(err, storage.ErrNoSuchKey) || errors.Is(err, storage.ErrNoSuchBucket) {
-		return false, 0, true
-	}
-	writeStorageError(w, err, r.URL.Path)
-	return false, 0, false
-}
-
 func (h *ObjectHandler) Get(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	rng, hasRange, err := parseRangeHeader(r.Header.Get("Range"))
 	if err != nil {
 		WriteS3Error(w, "InvalidRange", http.StatusRequestedRangeNotSatisfiable, r.URL.Path)
 		return
 	}
+	// Open the object and evaluate conditional headers while holding the
+	// per-key lock, then release the lock before streaming the body so a slow
+	// download cannot block other mutations of the same key.
+	unlock := lockObjectKey(bucket, key)
 	rc, info, err := h.backend.GetObject(bucket, key, rng)
 	if err != nil {
+		// If-Match (including "*") on a missing object is a failed
+		// precondition, not a plain 404.
+		if errors.Is(err, storage.ErrNoSuchKey) {
+			if outcome := evaluateConditions(r, nil, r.Method); outcome == conditionPreconditionFailed {
+				unlock()
+				writeConditionOutcome(w, r, nil, outcome)
+				return
+			}
+		}
+		unlock()
 		writeStorageError(w, err, r.URL.Path)
 		return
 	}
-	defer rc.Close()
+	if outcome := evaluateConditions(r, &info, r.Method); outcome != conditionProceed {
+		_ = rc.Close()
+		unlock()
+		writeConditionOutcome(w, r, &info, outcome)
+		return
+	}
 
 	SetStandardHeaders(w)
 	writeObjectHeaders(w, info)
@@ -199,6 +226,8 @@ func (h *ObjectHandler) Get(w http.ResponseWriter, r *http.Request, bucket, key 
 	if hasRange && rng != nil {
 		normalized, err := storage.NormalizeRange(info.Size, *rng)
 		if err != nil {
+			_ = rc.Close()
+			unlock()
 			WriteS3Error(w, "InvalidRange", http.StatusRequestedRangeNotSatisfiable, r.URL.Path)
 			return
 		}
@@ -206,8 +235,13 @@ func (h *ObjectHandler) Get(w http.ResponseWriter, r *http.Request, bucket, key 
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", normalized.Start, normalized.End, info.Size))
 		status = http.StatusPartialContent
 	}
+	// A 206 body is only part of the object; never advertise the full-object
+	// checksum on a range response.
+	writeObjectChecksumHeaders(w, r, info, status == http.StatusOK)
 	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+	unlock()
 	w.WriteHeader(status)
+	defer rc.Close()
 	written, copyErr := io.Copy(w, rc)
 	if copyErr != nil {
 		slog.Warn("stream object", "bucket", bucket, "key", key, "error", copyErr)
@@ -217,14 +251,30 @@ func (h *ObjectHandler) Get(w http.ResponseWriter, r *http.Request, bucket, key 
 }
 
 func (h *ObjectHandler) Head(w http.ResponseWriter, r *http.Request, bucket, key string) {
+	unlock := lockObjectKey(bucket, key)
 	info, err := h.backend.HeadObject(bucket, key)
 	if err != nil {
+		if errors.Is(err, storage.ErrNoSuchKey) {
+			if outcome := evaluateConditions(r, nil, r.Method); outcome == conditionPreconditionFailed {
+				unlock()
+				writeConditionOutcome(w, r, nil, outcome)
+				return
+			}
+		}
+		unlock()
 		writeStorageError(w, err, r.URL.Path)
+		return
+	}
+	if outcome := evaluateConditions(r, &info, r.Method); outcome != conditionProceed {
+		unlock()
+		writeConditionOutcome(w, r, &info, outcome)
 		return
 	}
 	SetStandardHeaders(w)
 	writeObjectHeaders(w, info)
+	writeObjectChecksumHeaders(w, r, info, true)
 	w.Header().Set("Content-Length", strconv.FormatInt(info.Size, 10))
+	unlock()
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -238,9 +288,16 @@ func (h *ObjectHandler) Delete(w http.ResponseWriter, r *http.Request, bucket, k
 		writeStorageError(w, headErr, r.URL.Path)
 		return
 	}
+	var current *storage.ObjectInfo
 	if headErr == nil {
+		current = &info
 		deletedSize = info.Size
 		deleted = true
+	}
+	// The condition check and the delete happen under the same key lock.
+	if outcome := evaluateConditions(r, current, http.MethodDelete); outcome != conditionProceed {
+		writeConditionOutcome(w, r, current, outcome)
+		return
 	}
 	if err := h.backend.DeleteObject(bucket, key); err != nil {
 		writeStorageError(w, err, r.URL.Path)
@@ -437,7 +494,7 @@ func parsePutObjectOptions(r *http.Request, metadata map[string]string) (storage
 		Metadata:    metadata,
 	}
 	if raw := r.Header.Get("Content-MD5"); raw != "" {
-		decoded, err := base64.StdEncoding.DecodeString(raw)
+		decoded, err := base64.StdEncoding.Strict().DecodeString(strings.TrimSpace(raw))
 		if err != nil || len(decoded) != md5DigestSize {
 			return storage.PutObjectOptions{}, storage.ErrInvalidDigest
 		}
@@ -448,7 +505,31 @@ func parsePutObjectOptions(r *http.Request, metadata map[string]string) (storage
 	} else if raw != "" && !isIgnoredPayloadSHA256(raw) {
 		return storage.PutObjectOptions{}, storage.ErrInvalidDigest
 	}
+	requestedChecksum, err := parseChecksumRequest(r)
+	if err != nil {
+		return storage.PutObjectOptions{}, err
+	}
+	if requestedChecksum.Algorithm != "" {
+		opts.ChecksumAlgorithm = string(requestedChecksum.Algorithm)
+		opts.ChecksumValue = requestedChecksum.Value
+	}
 	return opts, nil
+}
+
+// writePutChecksumHeaders returns the checksum the server actually computed
+// and persisted for a successful PutObject/UploadPart.
+func writePutChecksumHeaders(w http.ResponseWriter, info storage.ObjectInfo) {
+	if info.ChecksumAlgorithm == "" || info.ChecksumValue == "" {
+		return
+	}
+	algorithm, ok := checksum.ParseAlgorithm(info.ChecksumAlgorithm)
+	if !ok {
+		return
+	}
+	w.Header().Set(algorithm.HeaderName(), info.ChecksumValue)
+	if info.ChecksumType == checksum.TypeFullObject {
+		w.Header().Set("x-amz-checksum-type", info.ChecksumType)
+	}
 }
 
 func isConcretePayloadSHA256(value string) bool {
@@ -493,8 +574,24 @@ func parseRangeHeader(header string) (*storage.Range, bool, error) {
 	return &storage.Range{Start: start, End: end}, true, nil
 }
 
+// WriteStorageError maps storage/decoding errors to standard S3 XML errors.
+// It is exported so the server middleware (quota spooling) can reuse the same
+// mapping as object handlers.
+func WriteStorageError(w http.ResponseWriter, err error, resource string) {
+	writeStorageError(w, err, resource)
+}
+
 func writeStorageError(w http.ResponseWriter, err error, resource string) {
+	var headerErr *s3HeaderError
+	if errors.As(err, &headerErr) {
+		WriteS3ErrorWithMessage(w, headerErr.code, headerErr.status, resource, headerErr.message)
+		return
+	}
 	switch {
+	case errors.Is(err, checksum.ErrUnsupportedAlgorithm):
+		WriteS3Error(w, "InvalidRequest", http.StatusBadRequest, resource)
+	case errors.Is(err, storage.ErrInvalidRequest):
+		WriteS3Error(w, "InvalidRequest", http.StatusBadRequest, resource)
 	case errors.Is(err, storage.ErrInvalidBucketName):
 		WriteS3Error(w, "InvalidBucketName", http.StatusBadRequest, resource)
 	case errors.Is(err, storage.ErrInvalidPath):
@@ -519,6 +616,16 @@ func writeStorageError(w http.ResponseWriter, err error, resource string) {
 		WriteS3Error(w, "IncompleteBody", http.StatusBadRequest, resource)
 	case errors.Is(err, awschunked.ErrChecksumMismatch):
 		WriteS3Error(w, "BadDigest", http.StatusBadRequest, resource)
+	case errors.Is(err, awschunked.ErrInvalidChecksum):
+		WriteS3Error(w, "InvalidDigest", http.StatusBadRequest, resource)
+	case errors.Is(err, awschunked.ErrUnsupportedChecksum):
+		WriteS3ErrorWithMessage(w, "InvalidRequest", http.StatusBadRequest, resource,
+			"Unsupported checksum algorithm in aws-chunked trailer")
+	case errors.Is(err, awschunked.ErrMissingChecksum):
+		WriteS3ErrorWithMessage(w, "InvalidRequest", http.StatusBadRequest, resource,
+			"A checksum declared in x-amz-trailer was missing from the aws-chunked trailer")
+	case errors.Is(err, awschunked.ErrSignatureMismatch):
+		WriteS3Error(w, auth.CodeSignatureDoesNotMatch, http.StatusForbidden, resource)
 	case errors.Is(err, quota.ErrQuotaExceeded):
 		WriteS3Error(w, "QuotaExceeded", http.StatusForbidden, resource)
 	default:

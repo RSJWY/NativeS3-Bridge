@@ -47,6 +47,9 @@ server {
         proxy_http_version 1.1;
         proxy_cache off;
         proxy_cache_convert_head off;
+        # 非 2xx 必须原样透传后端 XML <Error>；默认即 off，这里显式写出，
+        # 并确认任何 include 的扩展配置没有重新打开它或配置 4xx/5xx error_page。
+        proxy_intercept_errors off;
         proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -87,7 +90,9 @@ server {
 }
 ```
 
-> **已有反向代理部署必须更新配置：** NativeS3-Bridge 镜像或二进制不会自动修改宿主机 Nginx 配置。升级或迁移后，应重新编辑/保存 S3 站点的反向代理块，确保 `location /` 包含 `proxy_cache off`、`proxy_cache_convert_head off` 和 `proxy_set_header Host $http_host`，然后执行 `nginx -t` 并 reload；无需为此重新构建 NativeS3-Bridge 镜像。
+> **已有反向代理部署必须更新配置：** NativeS3-Bridge 镜像或二进制不会自动修改宿主机 Nginx 配置。升级或迁移后，应重新编辑/保存 S3 站点的反向代理块，确保 `location /` 包含 `proxy_cache off`、`proxy_cache_convert_head off`、`proxy_intercept_errors off` 和 `proxy_set_header Host $http_host`，然后执行 `nginx -t` 并 reload；无需为此重新构建 NativeS3-Bridge 镜像。
+>
+> `proxy_intercept_errors` 在 Nginx 里默认是 `off`，但宝塔等面板生成的扩展配置（如 `vhost/nginx/extension/<域名>/*.conf`）或全局 `error_page 4xx/5xx` 可能把它打开，导致后端返回的标准 S3 XML `<Error>` 被替换成 Nginx 的 HTML 错误页、客户端拿不到 `BadDigest`/`PreconditionFailed` 等错误码。上线前请检查主配置和所有 include 文件。
 
 S3 SigV4 会把 HTTP method 纳入签名。Nginx 的代理缓存配置可能把客户端 `HEAD` 转成上游 `GET`，导致 `HeadObject`/`HeadBucket` 返回 `SignatureDoesNotMatch`，而 PUT/GET/DELETE 仍然正常。使用宝塔等面板生成配置时，还要检查额外 include 文件是否重新启用了 `proxy_cache` 或覆盖 `proxy_cache_convert_head off`。修复后，Nginx access log 与 NativeS3 `s3 request` 日志应同时记录 `HEAD`。
 

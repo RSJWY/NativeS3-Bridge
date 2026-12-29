@@ -19,17 +19,42 @@ type S3Error struct {
 }
 
 func WriteS3Error(w http.ResponseWriter, code string, httpStatus int, resource string) {
+	WriteS3ErrorWithMessage(w, code, httpStatus, resource, errorMessage(code))
+}
+
+// WriteS3ErrorWithMessage writes a standard S3 XML error with a caller
+// supplied message (used when a generic code such as InvalidRequest or
+// NotImplemented needs to explain exactly which feature was rejected).
+func WriteS3ErrorWithMessage(w http.ResponseWriter, code string, httpStatus int, resource, message string) {
 	requestID := ensureStandardHeaders(w)
 	w.Header().Set("Content-Type", "application/xml")
 	w.WriteHeader(httpStatus)
 	if err := xml.NewEncoder(w).Encode(S3Error{
 		Code:      code,
-		Message:   errorMessage(code),
+		Message:   message,
 		Resource:  resource,
 		RequestID: requestID,
 	}); err != nil {
 		slog.Warn("write s3 error", "error", err)
 	}
+}
+
+// s3HeaderError is a request header validation failure that already knows the
+// S3 error code and human readable message to return.
+type s3HeaderError struct {
+	code    string
+	message string
+	status  int
+}
+
+func (e *s3HeaderError) Error() string { return e.message }
+
+func newInvalidRequestError(message string) error {
+	return &s3HeaderError{code: "InvalidRequest", message: message, status: http.StatusBadRequest}
+}
+
+func newNotImplementedError(message string) error {
+	return &s3HeaderError{code: "NotImplemented", message: message, status: http.StatusNotImplemented}
 }
 
 func WriteXML(w http.ResponseWriter, status int, v any) {
@@ -77,9 +102,9 @@ func errorMessage(code string) string {
 	case "InvalidRange":
 		return "The requested range is not satisfiable."
 	case "BadDigest":
-		return "The Content-MD5 you specified did not match what we received."
+		return "The Content-MD5 or checksum value you specified did not match what we received."
 	case "InvalidDigest":
-		return "The Content-MD5 you specified was invalid."
+		return "The Content-MD5 or checksum value you specified was invalid."
 	case "MethodNotAllowed":
 		return "The specified method is not allowed."
 	case "AccessDenied":
@@ -100,6 +125,10 @@ func errorMessage(code string) string {
 		return "The XML you provided was not well-formed or did not validate."
 	case "InvalidRequest":
 		return "The request is not valid."
+	case "PreconditionFailed":
+		return "At least one of the pre-conditions you specified did not hold."
+	case "NotImplemented":
+		return "A header you provided implies functionality that is not implemented."
 	case "NoSuchUpload":
 		return "The specified multipart upload does not exist."
 	case "InvalidPart":

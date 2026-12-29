@@ -12,6 +12,12 @@ type ObjectInfo struct {
 	LastModified time.Time
 	ContentType  string
 	Metadata     map[string]string
+	// ChecksumAlgorithm/ChecksumValue/ChecksumType describe the persisted
+	// additional checksum. They are empty for objects created before checksum
+	// support existed or without a requested checksum.
+	ChecksumAlgorithm string
+	ChecksumValue     string
+	ChecksumType      string
 }
 
 type BucketInfo struct {
@@ -36,6 +42,11 @@ type PutObjectOptions struct {
 	Metadata      map[string]string
 	ContentMD5    []byte
 	ContentSHA256 string
+	// ChecksumAlgorithm requests that the server compute and persist an
+	// additional checksum. ChecksumValue optionally carries the expected
+	// standard-base64 digest supplied by the client.
+	ChecksumAlgorithm string
+	ChecksumValue     string
 }
 
 type Backend interface {

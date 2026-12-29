@@ -18,6 +18,10 @@ type Sidecar struct {
 	Size        int64             `json:"size"`
 	UploadedAt  string            `json:"uploaded_at"`
 	Directory   bool              `json:"directory"`
+
+	ChecksumAlgorithm string `json:"checksum_algorithm,omitempty"`
+	ChecksumValue     string `json:"checksum_value,omitempty"`
+	ChecksumType      string `json:"checksum_type,omitempty"`
 }
 
 func WriteSidecar(objPath, suffix string, s Sidecar) error {

@@ -7,7 +7,7 @@ panel/node 分离的轻量 S3 桥接系统。node 把操作系统上的真实目
 ## 核心特性
 
 - **原生文件 1:1 映射** — Bucket 是 `storage.data_root` 下的一级目录，Object Key 是 bucket 内的相对路径；对象字节原样落盘，不切块、不封装、不改名。
-- **S3 兼容 API** — Header SigV4 / query presigned、对象 CRUD、bucket 操作、分段上传、批量删除、服务端复制、tagging、自定义元数据、Range 下载。
+- **S3 兼容 API** — Header SigV4 / query presigned、对象 CRUD、bucket 操作、分段上传、批量删除、服务端复制、tagging、自定义元数据、Range 下载；条件请求（If-Match/If-None-Match/日期）、对象校验和（SHA256/SHA1/CRC32/CRC32C/CRC64NVME，含 Multipart 与 aws-chunked trailer）、GetObjectAttributes。
 - **管理面/数据面分离** — panel 只承载管理 UI、REST 与 mTLS 控制面；node 只承载 S3 数据面，并主动拨号连接 panel。
 - **多数据库** — panel 与 node 数据库物理独立，均支持 SQLite、MySQL、PostgreSQL（GORM）。
 - **配额与统计** — 每个 S3 credential 可设 quota，PUT 和 multipart complete 按最终对象大小计入用量，请求统计按 UTC 日期聚合。

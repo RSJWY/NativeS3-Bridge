@@ -160,38 +160,23 @@ func TestRouterAwsChunkedPut_WithoutDeclaredLength_WritesDecodedBytes(t *testing
 
 // ---- 带 chunk-signature 的多分块 PUT ----
 
-func TestRouterAwsChunkedPut_WithChunkSignature_Decodes(t *testing.T) {
+func TestRouterAwsChunkedPut_UnverifiedChunkSignatureRejected(t *testing.T) {
 	payload := "signed-multi-chunk-payload"
 	dataRoot := t.TempDir()
 	cred := &dbpkg.Credential{AccessKey: "test", SecretKey: "secret", Status: "enabled", QuotaBytes: 100}
 	router, backend, _, _ := newAwsChunkedTestRouter(t, cred, dataRoot)
 
+	// The helper sets STREAMING-UNSIGNED-PAYLOAD-TRAILER yet frames the body
+	// with chunk-signature extensions that cannot be verified. Such a request
+	// must be rejected, never accepted with the signatures silently ignored.
 	req := awsChunkedRequest(http.MethodPut, "/test-bucket/key.txt", payload, len(payload), true, nil)
 	rr := httptest.NewRecorder()
 	router.ServeHTTP(rr, req)
-	if rr.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200; body=%s", rr.Code, rr.Body.String())
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403; body=%s", rr.Code, rr.Body.String())
 	}
-
-	info, err := backend.HeadObject("test-bucket", "key.txt")
-	if err != nil {
-		t.Fatalf("HeadObject: %v", err)
-	}
-	if info.Size != int64(len(payload)) {
-		t.Fatalf("size = %d, want %d", info.Size, len(payload))
-	}
-	// 分块签名不得进入对象字节:解码后字节必须等于原始 payload。
-	rc, _, err := backend.GetObject("test-bucket", "key.txt", nil)
-	if err != nil {
-		t.Fatalf("GetObject: %v", err)
-	}
-	defer rc.Close()
-	body, err := io.ReadAll(rc)
-	if err != nil {
-		t.Fatalf("ReadAll: %v", err)
-	}
-	if string(body) != payload {
-		t.Fatalf("body = %q, want %q (chunk-signature leaked?)", body, payload)
+	if _, err := backend.HeadObject("test-bucket", "key.txt"); !errors.Is(err, storage.ErrNoSuchKey) {
+		t.Fatalf("HeadObject after rejected upload = %v, want ErrNoSuchKey", err)
 	}
 }
 

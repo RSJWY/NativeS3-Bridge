@@ -2,14 +2,19 @@ package awschunked
 
 import (
 	"bytes"
+	"crypto/hmac"
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"io"
 	"strings"
 	"testing"
+
+	"github.com/RSJWY/NativeS3-Bridge/pkg/checksum"
 )
 
 // chunkedBody 构造一个 aws-chunked 流;带签名时 chunk-signature 固定为 64 个 'a'。
@@ -98,16 +103,12 @@ func TestReader_EmptyObject(t *testing.T) {
 	}
 }
 
-func TestReader_WithChunkSignature(t *testing.T) {
+func TestReader_ChunkSignatureWithoutSignerRejected(t *testing.T) {
 	payload := "signed-payload"
 	raw := chunkedBody([]string{payload}, nil, true)
 	r := NewReader(strings.NewReader(raw), int64(len(payload)), nil)
-	out, err := io.ReadAll(r)
-	if err != nil {
-		t.Fatalf("ReadAll: %v", err)
-	}
-	if string(out) != payload {
-		t.Fatalf("got %q want %q", out, payload)
+	if _, err := io.ReadAll(r); !errors.Is(err, ErrSignatureMismatch) {
+		t.Fatalf("err = %v, want ErrSignatureMismatch", err)
 	}
 }
 
@@ -175,13 +176,22 @@ func TestReader_ChecksumAlgorithms(t *testing.T) {
 	}{
 		{"crc32", []string{"x-amz-checksum-crc32"}, base64CRC32("checksum-algo")},
 		{"crc32c", []string{"x-amz-checksum-crc32c"}, base64CRC32C("checksum-algo")},
+		{"crc64nvme", []string{"x-amz-checksum-crc64nvme"}, "D3gOhIHSoh8="},
 		{"sha1", []string{"x-amz-checksum-sha1"}, base64SHA1("checksum-algo")},
 		{"sha256", []string{"x-amz-checksum-sha256"}, base64SHA256("checksum-algo")},
 	}
 	payload := "checksum-algo"
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			raw := chunkedBody([]string{payload}, []string{tc.name + ":" + tc.trailer}, false)
+			value := tc.trailer
+			if tc.name == "crc64nvme" {
+				// The fixed vector above is for "hello world\n"; compute the
+				// digest for this test's payload instead.
+				h := checksum.CRC64NVME.NewHash()
+				_, _ = h.Write([]byte(payload))
+				value = base64.StdEncoding.EncodeToString(h.Sum(nil))
+			}
+			raw := chunkedBody([]string{payload}, []string{tc.algos[0] + ":" + value}, false)
 			r := NewReader(strings.NewReader(raw), int64(len(payload)), tc.algos)
 			out, err := io.ReadAll(r)
 			if err != nil {
@@ -204,16 +214,21 @@ func TestReader_ChecksumMismatch(t *testing.T) {
 	}
 }
 
-func TestReader_UnknownAlgorithmIgnored(t *testing.T) {
+func TestReader_UnknownAlgorithmRejected(t *testing.T) {
 	payload := "unknown-algo"
 	raw := chunkedBody([]string{payload}, []string{"x-amz-checksum-xxxx:" + base64CRC32(payload)}, false)
 	r := NewReader(strings.NewReader(raw), int64(len(payload)), []string{"x-amz-checksum-xxxx"})
-	out, err := io.ReadAll(r)
-	if err != nil {
-		t.Fatalf("ReadAll: %v", err)
+	if _, err := io.ReadAll(r); !errors.Is(err, ErrUnsupportedChecksum) {
+		t.Fatalf("err = %v, want ErrUnsupportedChecksum", err)
 	}
-	if string(out) != payload {
-		t.Fatalf("got %q want %q", out, payload)
+}
+
+func TestReader_MissingDeclaredTrailerRejected(t *testing.T) {
+	payload := "missing-trailer"
+	raw := chunkedBody([]string{payload}, nil, false)
+	r := NewReader(strings.NewReader(raw), int64(len(payload)), []string{"x-amz-checksum-crc32"})
+	if _, err := io.ReadAll(r); !errors.Is(err, ErrMissingChecksum) {
+		t.Fatalf("err = %v, want ErrMissingChecksum", err)
 	}
 }
 
@@ -364,8 +379,182 @@ func TestReader_MultiChunkWithSignatureAndTrailer(t *testing.T) {
 	parts := []string{"part1-", "part2-", "part3"}
 	payload := strings.Join(parts, "")
 	trailer := "x-amz-checksum-crc32:" + base64CRC32(payload)
-	raw := chunkedBody(parts, []string{trailer}, true)
+	raw := chunkedBody(parts, []string{trailer}, false)
 	r := NewReader(strings.NewReader(raw), int64(len(payload)), []string{"x-amz-checksum-crc32"})
+	out, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if string(out) != payload {
+		t.Fatalf("got %q want %q", out, payload)
+	}
+}
+
+// ---- Signed streaming (STREAMING-AWS4-HMAC-SHA256-PAYLOAD[-TRAILER]) ----
+
+func hmacSHA256Hex(key []byte, value string) string {
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(value))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func sha256Hex(value []byte) string {
+	sum := sha256.Sum256(value)
+	return hex.EncodeToString(sum[:])
+}
+
+func signStreamingTest(key []byte, amzDate, scope, prevSignature, algorithm, payloadHash string) string {
+	var b strings.Builder
+	b.WriteString(algorithm)
+	b.WriteByte('\n')
+	b.WriteString(amzDate)
+	b.WriteByte('\n')
+	b.WriteString(scope)
+	b.WriteByte('\n')
+	b.WriteString(prevSignature)
+	b.WriteByte('\n')
+	if algorithm == chunkSignatureAlgorithm {
+		b.WriteString(emptySHA256Hex)
+		b.WriteByte('\n')
+	}
+	b.WriteString(payloadHash)
+	return hmacSHA256Hex(key, b.String())
+}
+
+func buildSignedStreamingBody(t *testing.T, key []byte, amzDate, scope, seed string, chunks [][]byte, trailerLines []string, withTrailerSig bool) string {
+	t.Helper()
+	var b strings.Builder
+	prev := seed
+	for _, chunk := range chunks {
+		sig := signStreamingTest(key, amzDate, scope, prev, chunkSignatureAlgorithm, sha256Hex(chunk))
+		fmt.Fprintf(&b, "%x;chunk-signature=%s\r\n", len(chunk), sig)
+		b.Write(chunk)
+		b.WriteString("\r\n")
+		prev = sig
+	}
+	zeroSig := signStreamingTest(key, amzDate, scope, prev, chunkSignatureAlgorithm, emptySHA256Hex)
+	b.WriteString("0;chunk-signature=")
+	b.WriteString(zeroSig)
+	b.WriteString("\r\n")
+	prev = zeroSig
+	var canonical strings.Builder
+	for _, line := range trailerLines {
+		b.WriteString(line)
+		b.WriteString("\r\n")
+		name, value, _ := strings.Cut(line, ":")
+		canonical.WriteString(strings.ToLower(strings.TrimSpace(name)))
+		canonical.WriteByte(':')
+		canonical.WriteString(strings.TrimSpace(value))
+		canonical.WriteByte('\n')
+	}
+	if withTrailerSig {
+		trailerSig := signStreamingTest(key, amzDate, scope, prev, trailerSignatureAlgorithm, sha256Hex([]byte(canonical.String())))
+		b.WriteString("x-amz-trailer-signature:")
+		b.WriteString(trailerSig)
+		b.WriteString("\r\n")
+	}
+	b.WriteString("\r\n")
+	return b.String()
+}
+
+func TestReader_SignedStreamingChunksAndTrailer(t *testing.T) {
+	key := []byte("test-signing-key")
+	amzDate := "20261229T000000Z"
+	scope := "20261229/us-east-1/s3/aws4_request"
+	seed := strings.Repeat("b", 64)
+	payload := "signed-streaming-payload"
+	chunks := [][]byte{[]byte(payload[:7]), []byte(payload[7:16]), []byte(payload[16:])}
+	digest := base64SHA256(payload)
+	raw := buildSignedStreamingBody(t, key, amzDate, scope, seed, chunks,
+		[]string{"x-amz-checksum-sha256:" + digest}, true)
+	cfg := Config{
+		ExpectedSize:           int64(len(payload)),
+		TrailerAlgorithms:      []string{"x-amz-checksum-sha256"},
+		AllowTrailers:          true,
+		Signer:                 &Signer{Key: key, AmzDate: amzDate, Scope: scope, PreviousSignature: seed},
+		VerifyTrailerSignature: true,
+	}
+	r := NewReaderWithConfig(strings.NewReader(raw), cfg)
+	out, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if string(out) != payload {
+		t.Fatalf("got %q want %q", out, payload)
+	}
+	if r.Trailers()["x-amz-checksum-sha256"] != digest {
+		t.Fatalf("trailer missing: %#v", r.Trailers())
+	}
+}
+
+func TestReader_SignedStreamingTamperedChunkRejected(t *testing.T) {
+	key := []byte("test-signing-key")
+	amzDate := "20261229T000000Z"
+	scope := "20261229/us-east-1/s3/aws4_request"
+	seed := strings.Repeat("b", 64)
+	payload := "signed-tamper"
+	raw := buildSignedStreamingBody(t, key, amzDate, scope, seed, [][]byte{[]byte(payload)}, nil, false)
+	// Flip one hex character in the first chunk signature.
+	idx := strings.Index(raw, "chunk-signature=") + len("chunk-signature=")
+	tampered := []byte(raw)
+	if tampered[idx] == '0' {
+		tampered[idx] = '1'
+	} else {
+		tampered[idx] = '0'
+	}
+	cfg := Config{
+		ExpectedSize:  int64(len(payload)),
+		AllowTrailers: false,
+		Signer:        &Signer{Key: key, AmzDate: amzDate, Scope: scope, PreviousSignature: seed},
+	}
+	r := NewReaderWithConfig(bytes.NewReader(tampered), cfg)
+	if _, err := io.ReadAll(r); !errors.Is(err, ErrSignatureMismatch) {
+		t.Fatalf("err = %v, want ErrSignatureMismatch", err)
+	}
+}
+
+func TestReader_SignedStreamingTamperedTrailerSignatureRejected(t *testing.T) {
+	key := []byte("test-signing-key")
+	amzDate := "20261229T000000Z"
+	scope := "20261229/us-east-1/s3/aws4_request"
+	seed := strings.Repeat("b", 64)
+	payload := "signed-trailer"
+	digest := base64SHA256(payload)
+	raw := buildSignedStreamingBody(t, key, amzDate, scope, seed, [][]byte{[]byte(payload)},
+		[]string{"x-amz-checksum-sha256:" + digest}, true)
+	idx := strings.LastIndex(raw, "x-amz-trailer-signature:") + len("x-amz-trailer-signature:")
+	tampered := []byte(raw)
+	if tampered[idx] == '0' {
+		tampered[idx] = '1'
+	} else {
+		tampered[idx] = '0'
+	}
+	cfg := Config{
+		ExpectedSize:           int64(len(payload)),
+		TrailerAlgorithms:      []string{"x-amz-checksum-sha256"},
+		AllowTrailers:          true,
+		Signer:                 &Signer{Key: key, AmzDate: amzDate, Scope: scope, PreviousSignature: seed},
+		VerifyTrailerSignature: true,
+	}
+	r := NewReaderWithConfig(bytes.NewReader(tampered), cfg)
+	if _, err := io.ReadAll(r); !errors.Is(err, ErrSignatureMismatch) {
+		t.Fatalf("err = %v, want ErrSignatureMismatch", err)
+	}
+}
+
+func TestReader_SignedStreamingWithoutTrailers(t *testing.T) {
+	key := []byte("test-signing-key")
+	amzDate := "20261229T000000Z"
+	scope := "20261229/us-east-1/s3/aws4_request"
+	seed := strings.Repeat("b", 64)
+	payload := "signed-no-trailer"
+	raw := buildSignedStreamingBody(t, key, amzDate, scope, seed, [][]byte{[]byte(payload)}, nil, false)
+	cfg := Config{
+		ExpectedSize:  int64(len(payload)),
+		AllowTrailers: false,
+		Signer:        &Signer{Key: key, AmzDate: amzDate, Scope: scope, PreviousSignature: seed},
+	}
+	r := NewReaderWithConfig(strings.NewReader(raw), cfg)
 	out, err := io.ReadAll(r)
 	if err != nil {
 		t.Fatalf("ReadAll: %v", err)

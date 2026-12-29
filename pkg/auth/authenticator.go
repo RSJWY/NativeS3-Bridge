@@ -28,49 +28,71 @@ func (a *LocalSigV4Authenticator) Verify(r *http.Request) (*Identity, error) {
 	if HasPresignQuery(r) {
 		return a.verifyPresigned(r)
 	}
+	identity, _, err := a.verifyHeader(r)
+	return identity, err
+}
 
+// VerifyStreaming is Verify plus the SigV4 signing material needed to check
+// signed aws-chunked chunk/trailer signatures. Presigned requests do not use
+// signed streaming payloads and return no streaming material.
+func (a *LocalSigV4Authenticator) VerifyStreaming(r *http.Request) (*Identity, *StreamingAuth, error) {
+	if HasPresignQuery(r) {
+		identity, err := a.verifyPresigned(r)
+		return identity, nil, err
+	}
+	return a.verifyHeader(r)
+}
+
+func (a *LocalSigV4Authenticator) verifyHeader(r *http.Request) (*Identity, *StreamingAuth, error) {
 	parsed, err := ParseAuthorization(r.Header.Get("Authorization"))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if parsed.Region != a.region || parsed.Service != ServiceS3 {
-		return nil, NewError(CodeSignatureDoesNotMatch)
+		return nil, nil, NewError(CodeSignatureDoesNotMatch)
 	}
 
 	amzDate := r.Header.Get("x-amz-date")
 	if amzDate == "" {
-		return nil, NewError(CodeSignatureDoesNotMatch)
+		return nil, nil, NewError(CodeSignatureDoesNotMatch)
 	}
 	requestTime, err := time.Parse("20060102T150405Z", amzDate)
 	if err != nil || parsed.Date != requestTime.Format("20060102") {
-		return nil, NewError(CodeSignatureDoesNotMatch)
+		return nil, nil, NewError(CodeSignatureDoesNotMatch)
 	}
 	if skew := a.now().UTC().Sub(requestTime.UTC()); skew > a.clockSkew || skew < -a.clockSkew {
-		return nil, NewError(CodeRequestTimeTooSkewed)
+		return nil, nil, NewError(CodeRequestTimeTooSkewed)
 	}
 
 	cred, err := a.store.Get(parsed.AccessKey)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if cred.Status != "enabled" {
-		return nil, NewError(CodeAccessDenied)
+		return nil, nil, NewError(CodeAccessDenied)
 	}
 	payloadHash, err := PayloadHash(r)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	canonical, err := CanonicalRequest(r, parsed.SignedHeaders, payloadHash)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	stringToSign := StringToSign(amzDate, parsed.Date, parsed.Region, parsed.Service, canonical)
-	expected := SignString(DeriveSigningKey(cred.SecretKey, parsed.Date, parsed.Region, parsed.Service), stringToSign)
+	signingKey := DeriveSigningKey(cred.SecretKey, parsed.Date, parsed.Region, parsed.Service)
+	expected := SignString(signingKey, stringToSign)
 	if !ConstantTimeSignatureEqual(expected, parsed.Signature) {
-		return nil, NewError(CodeSignatureDoesNotMatch)
+		return nil, nil, NewError(CodeSignatureDoesNotMatch)
 	}
 
-	return &Identity{CredentialID: cred.ID, AccessKey: cred.AccessKey, Bucket: cred.Bucket, QuotaBytes: cred.QuotaBytes, UsedBytes: cred.UsedBytes}, nil
+	streaming := &StreamingAuth{
+		SigningKey:    signingKey,
+		SeedSignature: expected,
+		AmzDate:       amzDate,
+		Scope:         strings.Join([]string{parsed.Date, parsed.Region, parsed.Service, terminalScope}, "/"),
+	}
+	return &Identity{CredentialID: cred.ID, AccessKey: cred.AccessKey, Bucket: cred.Bucket, QuotaBytes: cred.QuotaBytes, UsedBytes: cred.UsedBytes}, streaming, nil
 }
 
 func HasPresignQuery(r *http.Request) bool {

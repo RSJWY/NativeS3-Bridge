@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -99,6 +100,9 @@ func writeSlowDown(w http.ResponseWriter, r *http.Request) {
 
 func (r *Router) dispatch(w http.ResponseWriter, req *http.Request) {
 	bucket, key := parseS3Path(req.URL.Path)
+	if rejectUnsupportedSubresources(w, req, bucket, key) {
+		return
+	}
 	if bucket == "" {
 		if req.Method == http.MethodGet {
 			r.bucketHandler.ListBuckets(w, req)
@@ -158,6 +162,17 @@ func (r *Router) dispatch(w http.ResponseWriter, req *http.Request) {
 			writeBucketMetadataError(w, err, req.URL.Path)
 			return
 		}
+	}
+
+	// GetObjectAttributes is selected by the bare ?attributes query parameter;
+	// the actual attribute list is carried in x-amz-object-attributes.
+	if hasQuery(req, "attributes") {
+		if req.Method != http.MethodGet {
+			handlers.WriteS3Error(w, "MethodNotAllowed", http.StatusMethodNotAllowed, req.URL.Path)
+			return
+		}
+		r.objectHandler.GetAttributes(w, req, bucket, key)
+		return
 	}
 
 	if hasQuery(req, "tagging") {
@@ -331,7 +346,14 @@ func Auth(authenticator auth.Authenticator, aclLookup ACLLookup) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if hasCredentials(r) {
-				id, err := authenticator.Verify(r)
+				var id *auth.Identity
+				var streaming *auth.StreamingAuth
+				var err error
+				if streamingAuthenticator, ok := authenticator.(auth.StreamingAuthenticator); ok {
+					id, streaming, err = streamingAuthenticator.VerifyStreaming(r)
+				} else {
+					id, err = authenticator.Verify(r)
+				}
 				if err != nil {
 					code := auth.ErrorCode(err)
 					logAuthDenied(w, r, "verify_failed", code)
@@ -346,7 +368,9 @@ func Auth(authenticator auth.Authenticator, aclLookup ACLLookup) Middleware {
 						return
 					}
 				}
-				next.ServeHTTP(w, r.WithContext(auth.WithIdentity(r.Context(), id)))
+				ctx := auth.WithIdentity(r.Context(), id)
+				ctx = auth.WithStreamingAuth(ctx, streaming)
+				next.ServeHTTP(w, r.WithContext(ctx))
 				return
 			}
 
@@ -431,8 +455,20 @@ func quotaMiddleware(next http.Handler, precheck bool) http.Handler {
 			}
 			size := contentLengthForQuota(r)
 			if size < 0 {
-				handlers.WriteS3Error(w, "InvalidArgument", http.StatusBadRequest, r.URL.Path)
-				return
+				// Unknown-length streaming upload (HTTP chunked, or aws-chunked
+				// without x-amz-decoded-content-length, which is what Go SDKs
+				// send for non-seekable bodies). Spool the decoded body to a
+				// temporary file to learn its size, then continue through the
+				// normal quota reservation path. Quota precheck cannot happen
+				// before the size is known.
+				var spool *spooledBody
+				var spoolErr error
+				size, spool, spoolErr = spoolUnknownLengthBody(r)
+				if spoolErr != nil {
+					handlers.WriteStorageError(w, spoolErr, r.URL.Path)
+					return
+				}
+				defer spool.CloseAndRemove()
 			}
 			if precheck {
 				if err := quota.Check(id, size); err != nil {
@@ -489,4 +525,106 @@ func contentLengthForQuota(r *http.Request) int64 {
 		return size
 	}
 	return r.ContentLength
+}
+
+// spooledBody is the temporary file backing an upload whose length was not
+// known when the request arrived. The file is removed after the handler
+// returns (or after an early quota rejection).
+type spooledBody struct {
+	file *os.File
+	name string
+}
+
+func (s *spooledBody) Read(p []byte) (int, error) { return s.file.Read(p) }
+func (s *spooledBody) Close() error               { return s.file.Close() }
+
+func (s *spooledBody) CloseAndRemove() {
+	_ = s.file.Close()
+	_ = os.Remove(s.name)
+}
+
+// spoolUnknownLengthBody drains r.Body (already aws-chunked-decoded when
+// applicable) into a temp file and replaces r.Body with the rewinded file, so
+// downstream code sees an ordinary known-length request.
+func spoolUnknownLengthBody(r *http.Request) (int64, *spooledBody, error) {
+	if r.Body == nil {
+		return 0, nil, errors.New("missing request body")
+	}
+	tmp, err := os.CreateTemp("", "natives3-upload-*")
+	if err != nil {
+		return 0, nil, err
+	}
+	name := tmp.Name()
+	written, copyErr := io.Copy(tmp, r.Body)
+	if copyErr != nil {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+		return 0, nil, copyErr
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+		return 0, nil, err
+	}
+	spool := &spooledBody{file: tmp, name: name}
+	r.Body = spool
+	r.ContentLength = written
+	return written, spool, nil
+}
+
+// unsupportedS3Subresources lists subresources/parameters whose S3 semantics
+// this server does not implement. Requests using them must fail explicitly
+// instead of falling through to an unrelated object/bucket operation and
+// returning a misleading 200.
+var unsupportedS3Subresources = map[string]struct{}{
+	"acl": {}, "policy": {}, "cors": {}, "lifecycle": {}, "encryption": {},
+	"website": {}, "logging": {}, "notification": {}, "replication": {},
+	"accelerate": {}, "requestpayment": {}, "analytics": {}, "inventory": {},
+	"metrics": {}, "intelligent-tiering": {}, "ownershipcontrols": {},
+	"publicaccessblock": {}, "object-lock": {}, "legal-hold": {}, "retention": {},
+	"restore": {}, "select": {}, "torrent": {}, "versions": {}, "versionid": {},
+}
+
+func rejectUnsupportedSubresources(w http.ResponseWriter, r *http.Request, bucket, key string) bool {
+	if bucket == "" {
+		return false
+	}
+	query := r.URL.Query()
+	for name := range query {
+		if _, unsupported := unsupportedS3Subresources[strings.ToLower(name)]; unsupported {
+			handlers.WriteS3ErrorWithMessage(w, "NotImplemented", http.StatusNotImplemented, r.URL.Path,
+				fmt.Sprintf("S3 subresource or parameter %q is not implemented", name))
+			return true
+		}
+	}
+	// Known subresources that are implemented only for some methods or scopes.
+	if key == "" {
+		if hasQuery(r, "versioning") && r.Method != http.MethodGet {
+			handlers.WriteS3ErrorWithMessage(w, "NotImplemented", http.StatusNotImplemented, r.URL.Path,
+				"PutBucketVersioning is not implemented")
+			return true
+		}
+		if hasQuery(r, "location") && r.Method != http.MethodGet {
+			handlers.WriteS3ErrorWithMessage(w, "NotImplemented", http.StatusNotImplemented, r.URL.Path,
+				"Bucket location writes are not implemented")
+			return true
+		}
+		if hasQuery(r, "tagging") || hasQuery(r, "attributes") {
+			handlers.WriteS3ErrorWithMessage(w, "NotImplemented", http.StatusNotImplemented, r.URL.Path,
+				"Bucket-level tagging/attributes are not implemented")
+			return true
+		}
+		return false
+	}
+	if hasQuery(r, "versioning") || hasQuery(r, "location") || hasQuery(r, "delete") {
+		handlers.WriteS3ErrorWithMessage(w, "NotImplemented", http.StatusNotImplemented, r.URL.Path,
+			"Object-level versioning/location/delete subresources are not implemented")
+		return true
+	}
+	if hasQuery(r, "uploads") && r.Method != http.MethodPost {
+		handlers.WriteS3ErrorWithMessage(w, "NotImplemented", http.StatusNotImplemented, r.URL.Path,
+			"Only CreateMultipartUpload (POST ?uploads) is implemented for this subresource")
+		return true
+	}
+	return false
 }

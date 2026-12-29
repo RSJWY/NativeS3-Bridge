@@ -16,7 +16,10 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+
+	"github.com/RSJWY/NativeS3-Bridge/pkg/checksum"
 )
 
 var (
@@ -65,7 +68,7 @@ func (b *FileBackend) PutObjectWithMetadata(bucket, key string, r io.Reader, con
 }
 
 func (b *FileBackend) PutObjectWithOptions(bucket, key string, r io.Reader, opts PutObjectOptions) (ObjectInfo, error) {
-	expectedSHA256, err := validatePutObjectOptions(opts)
+	expectedSHA256, checksumAlgo, expectedChecksum, err := validatePutObjectOptions(opts)
 	if err != nil {
 		return ObjectInfo{}, err
 	}
@@ -86,6 +89,11 @@ func (b *FileBackend) PutObjectWithOptions(bucket, key string, r io.Reader, opts
 			sha256Hasher = sha256.New()
 			writers = append(writers, sha256Hasher)
 		}
+		var checksumHasher hash.Hash
+		if checksumAlgo != "" {
+			checksumHasher = checksumAlgo.NewHash()
+			writers = append(writers, checksumHasher)
+		}
 		size, copyErr := io.Copy(io.MultiWriter(writers...), io.LimitReader(r, 1))
 		if copyErr != nil {
 			return ObjectInfo{}, copyErr
@@ -100,6 +108,16 @@ func (b *FileBackend) PutObjectWithOptions(bucket, key string, r io.Reader, opts
 		if expectedSHA256 != nil && !bytes.Equal(sha256Hasher.Sum(nil), expectedSHA256) {
 			return ObjectInfo{}, ErrBadDigest
 		}
+		checksumValue := ""
+		checksumType := ""
+		if checksumAlgo != "" {
+			sum := checksumHasher.Sum(nil)
+			if expectedChecksum != nil && !bytes.Equal(sum, expectedChecksum) {
+				return ObjectInfo{}, ErrBadDigest
+			}
+			checksumValue = checksumAlgo.Encode(sum)
+			checksumType = checksum.TypeFullObject
+		}
 		_, statErr := os.Stat(target)
 		createdDir := errors.Is(statErr, os.ErrNotExist)
 		if statErr != nil && !createdDir {
@@ -110,13 +128,16 @@ func (b *FileBackend) PutObjectWithOptions(bucket, key string, r io.Reader, opts
 		}
 
 		if err := WriteSidecar(target, b.metadataSuffix, Sidecar{
-			ETag:        emptyETag,
-			ContentType: resolvedContentType,
-			Metadata:    meta,
-			Tags:        map[string]string{},
-			Size:        0,
-			Directory:   true,
-			UploadedAt:  now.Format(time.RFC3339),
+			ETag:              emptyETag,
+			ContentType:       resolvedContentType,
+			Metadata:          meta,
+			Tags:              map[string]string{},
+			Size:              0,
+			Directory:         true,
+			UploadedAt:        now.Format(time.RFC3339),
+			ChecksumAlgorithm: string(checksumAlgo),
+			ChecksumValue:     checksumValue,
+			ChecksumType:      checksumType,
 		}); err != nil {
 			if createdDir {
 				_ = os.Remove(target)
@@ -125,12 +146,15 @@ func (b *FileBackend) PutObjectWithOptions(bucket, key string, r io.Reader, opts
 		}
 		b.setContentType(target, resolvedContentType)
 		return ObjectInfo{
-			Key:          filepath.ToSlash(key),
-			Size:         0,
-			ETag:         emptyETag,
-			LastModified: now,
-			ContentType:  resolvedContentType,
-			Metadata:     meta,
+			Key:               filepath.ToSlash(key),
+			Size:              0,
+			ETag:              emptyETag,
+			LastModified:      now,
+			ContentType:       resolvedContentType,
+			Metadata:          meta,
+			ChecksumAlgorithm: string(checksumAlgo),
+			ChecksumValue:     checksumValue,
+			ChecksumType:      checksumType,
 		}, nil
 	}
 
@@ -151,6 +175,11 @@ func (b *FileBackend) PutObjectWithOptions(bucket, key string, r io.Reader, opts
 		sha256Hasher = sha256.New()
 		writers = append(writers, sha256Hasher)
 	}
+	var checksumHasher hash.Hash
+	if checksumAlgo != "" {
+		checksumHasher = checksumAlgo.NewHash()
+		writers = append(writers, checksumHasher)
+	}
 	size, copyErr := io.Copy(io.MultiWriter(writers...), r)
 	syncErr := f.Sync()
 	closeErr := f.Close()
@@ -167,6 +196,17 @@ func (b *FileBackend) PutObjectWithOptions(bucket, key string, r io.Reader, opts
 		_ = os.Remove(tmp)
 		return ObjectInfo{}, ErrBadDigest
 	}
+	checksumValue := ""
+	checksumType := ""
+	if checksumAlgo != "" {
+		sum := checksumHasher.Sum(nil)
+		if expectedChecksum != nil && !bytes.Equal(sum, expectedChecksum) {
+			_ = os.Remove(tmp)
+			return ObjectInfo{}, ErrBadDigest
+		}
+		checksumValue = checksumAlgo.Encode(sum)
+		checksumType = checksum.TypeFullObject
+	}
 	if err := os.Rename(tmp, target); err != nil {
 		_ = os.Remove(tmp)
 		return ObjectInfo{}, err
@@ -178,38 +218,61 @@ func (b *FileBackend) PutObjectWithOptions(bucket, key string, r io.Reader, opts
 	}
 	etag := hex.EncodeToString(computedMD5)
 	if err := WriteSidecar(target, b.metadataSuffix, Sidecar{
-		ETag:        etag,
-		ContentType: resolvedContentType,
-		Metadata:    meta,
-		Tags:        map[string]string{},
-		Size:        size,
-		UploadedAt:  now.Format(time.RFC3339),
+		ETag:              etag,
+		ContentType:       resolvedContentType,
+		Metadata:          meta,
+		Tags:              map[string]string{},
+		Size:              size,
+		UploadedAt:        now.Format(time.RFC3339),
+		ChecksumAlgorithm: string(checksumAlgo),
+		ChecksumValue:     checksumValue,
+		ChecksumType:      checksumType,
 	}); err != nil {
 		return ObjectInfo{}, err
 	}
 	b.setContentType(target, resolvedContentType)
 	return ObjectInfo{
-		Key:          filepath.ToSlash(key),
-		Size:         size,
-		ETag:         etag,
-		LastModified: info.ModTime().UTC(),
-		ContentType:  resolvedContentType,
-		Metadata:     meta,
+		Key:               filepath.ToSlash(key),
+		Size:              size,
+		ETag:              etag,
+		LastModified:      info.ModTime().UTC(),
+		ContentType:       resolvedContentType,
+		Metadata:          meta,
+		ChecksumAlgorithm: string(checksumAlgo),
+		ChecksumValue:     checksumValue,
+		ChecksumType:      checksumType,
 	}, nil
 }
 
-func validatePutObjectOptions(opts PutObjectOptions) ([]byte, error) {
+func validatePutObjectOptions(opts PutObjectOptions) ([]byte, checksum.Algorithm, []byte, error) {
 	if len(opts.ContentMD5) > 0 && len(opts.ContentMD5) != md5.Size {
-		return nil, ErrInvalidDigest
+		return nil, "", nil, ErrInvalidDigest
 	}
-	if opts.ContentSHA256 == "" {
-		return nil, nil
+	var expectedSHA256 []byte
+	if opts.ContentSHA256 != "" {
+		decoded, err := hex.DecodeString(opts.ContentSHA256)
+		if err != nil || len(decoded) != sha256.Size {
+			return nil, "", nil, ErrInvalidDigest
+		}
+		expectedSHA256 = decoded
 	}
-	expectedSHA256, err := hex.DecodeString(opts.ContentSHA256)
-	if err != nil || len(expectedSHA256) != sha256.Size {
-		return nil, ErrInvalidDigest
+	var algo checksum.Algorithm
+	var expectedChecksum []byte
+	if opts.ChecksumAlgorithm != "" || opts.ChecksumValue != "" {
+		parsed, ok := checksum.ParseAlgorithm(opts.ChecksumAlgorithm)
+		if !ok {
+			return nil, "", nil, checksum.ErrUnsupportedAlgorithm
+		}
+		algo = parsed
+		if opts.ChecksumValue != "" {
+			decoded, err := algo.Decode(opts.ChecksumValue)
+			if err != nil {
+				return nil, "", nil, ErrInvalidDigest
+			}
+			expectedChecksum = decoded
+		}
 	}
-	return expectedSHA256, nil
+	return expectedSHA256, algo, expectedChecksum, nil
 }
 
 func (b *FileBackend) GetObject(bucket, key string, rng *Range) (io.ReadCloser, ObjectInfo, error) {
@@ -267,7 +330,7 @@ func (b *FileBackend) HeadObject(bucket, key string) (ObjectInfo, error) {
 	if isMarkerKey(key) {
 		info, err := os.Stat(target)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 				return ObjectInfo{}, ErrNoSuchKey
 			}
 			return ObjectInfo{}, err
@@ -283,10 +346,12 @@ func (b *FileBackend) HeadObject(bucket, key string) (ObjectInfo, error) {
 			contentType := b.contentTypeFor(target, key)
 			metadata := map[string]string{}
 			etag := ""
+			checksumAlgorithm, checksumValue, checksumType := "", "", ""
 			if exists {
 				etag = sidecar.ETag
 				contentType = normalizeSidecarContentType(sidecar, contentType)
 				metadata = cloneStringMap(sidecar.Metadata)
+				checksumAlgorithm, checksumValue, checksumType = sidecar.ChecksumAlgorithm, sidecar.ChecksumValue, sidecar.ChecksumType
 			}
 			if etag == "" {
 				etag, err = fileMD5(target)
@@ -294,7 +359,11 @@ func (b *FileBackend) HeadObject(bucket, key string) (ObjectInfo, error) {
 					return ObjectInfo{}, err
 				}
 			}
-			return ObjectInfo{Key: filepath.ToSlash(key), Size: 0, ETag: etag, LastModified: info.ModTime().UTC(), ContentType: contentType, Metadata: metadata}, nil
+			return ObjectInfo{
+				Key: filepath.ToSlash(key), Size: 0, ETag: etag, LastModified: info.ModTime().UTC(),
+				ContentType: contentType, Metadata: metadata,
+				ChecksumAlgorithm: checksumAlgorithm, ChecksumValue: checksumValue, ChecksumType: checksumType,
+			}, nil
 		}
 		sidecar, exists, err := ReadSidecar(target, b.metadataSuffix)
 		if err != nil {
@@ -308,18 +377,21 @@ func (b *FileBackend) HeadObject(bucket, key string) (ObjectInfo, error) {
 			contentType = sidecar.ContentType
 		}
 		return ObjectInfo{
-			Key:          filepath.ToSlash(key),
-			Size:         0,
-			ETag:         emptyETag,
-			LastModified: info.ModTime().UTC(),
-			ContentType:  contentType,
-			Metadata:     cloneStringMap(sidecar.Metadata),
+			Key:               filepath.ToSlash(key),
+			Size:              0,
+			ETag:              emptyETag,
+			LastModified:      info.ModTime().UTC(),
+			ContentType:       contentType,
+			Metadata:          cloneStringMap(sidecar.Metadata),
+			ChecksumAlgorithm: sidecar.ChecksumAlgorithm,
+			ChecksumValue:     sidecar.ChecksumValue,
+			ChecksumType:      sidecar.ChecksumType,
 		}, nil
 	}
 
 	info, err := os.Stat(target)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 			return ObjectInfo{}, ErrNoSuchKey
 		}
 		return ObjectInfo{}, err
@@ -334,6 +406,7 @@ func (b *FileBackend) HeadObject(bucket, key string) (ObjectInfo, error) {
 	contentType := b.contentTypeFor(target, key)
 	metadata := map[string]string{}
 	etag := ""
+	checksumAlgorithm, checksumValue, checksumType := "", "", ""
 	if exists {
 		if sidecar.ETag != "" {
 			etag = sidecar.ETag
@@ -342,6 +415,7 @@ func (b *FileBackend) HeadObject(bucket, key string) (ObjectInfo, error) {
 			contentType = sidecar.ContentType
 		}
 		metadata = cloneStringMap(sidecar.Metadata)
+		checksumAlgorithm, checksumValue, checksumType = sidecar.ChecksumAlgorithm, sidecar.ChecksumValue, sidecar.ChecksumType
 	}
 	if etag == "" {
 		etag, err = fileMD5(target)
@@ -350,12 +424,15 @@ func (b *FileBackend) HeadObject(bucket, key string) (ObjectInfo, error) {
 		}
 	}
 	return ObjectInfo{
-		Key:          filepath.ToSlash(key),
-		Size:         info.Size(),
-		ETag:         etag,
-		LastModified: info.ModTime().UTC(),
-		ContentType:  contentType,
-		Metadata:     metadata,
+		Key:               filepath.ToSlash(key),
+		Size:              info.Size(),
+		ETag:              etag,
+		LastModified:      info.ModTime().UTC(),
+		ContentType:       contentType,
+		Metadata:          metadata,
+		ChecksumAlgorithm: checksumAlgorithm,
+		ChecksumValue:     checksumValue,
+		ChecksumType:      checksumType,
 	}, nil
 }
 

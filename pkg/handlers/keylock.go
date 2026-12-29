@@ -32,10 +32,10 @@ func lockObjectKey(bucket, key string) func() {
 // the per-key lock. Every object-changing handler uses this order, while a
 // full telemetry rebuild takes the exclusive side of the node-wide gate.
 func lockTelemetryObject(recorder TelemetryRecorder, bucket, key string) func() {
-	if recorder == nil {
-		return func() {}
+	endMutation := func() {}
+	if recorder != nil {
+		endMutation = recorder.BeginMutation()
 	}
-	endMutation := recorder.BeginMutation()
 	unlockKey := lockObjectKey(bucket, key)
 	return func() {
 		unlockKey()

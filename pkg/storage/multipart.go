@@ -1,11 +1,13 @@
 package storage
 
 import (
+	"bytes"
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"log/slog"
 	"os"
@@ -16,27 +18,35 @@ import (
 	"sync"
 	"time"
 
+	"github.com/RSJWY/NativeS3-Bridge/pkg/checksum"
 	"github.com/google/uuid"
 )
 
 var (
-	ErrNoSuchUpload          = errors.New("no such multipart upload")
-	ErrInvalidPartNumber     = errors.New("invalid part number")
-	ErrInvalidPart           = errors.New("invalid part")
-	ErrInvalidPartOrder      = errors.New("invalid part order")
-	ErrMultipartStorageLimit = errors.New("multipart pending storage limit exceeded")
+	ErrNoSuchUpload              = errors.New("no such multipart upload")
+	ErrInvalidPartNumber         = errors.New("invalid part number")
+	ErrInvalidPart               = errors.New("invalid part")
+	ErrInvalidPartOrder          = errors.New("invalid part order")
+	ErrMultipartStorageLimit     = errors.New("multipart pending storage limit exceeded")
+	ErrChecksumAlgorithmMismatch = errors.New("checksum algorithm does not match multipart upload")
+	ErrInvalidRequest            = errors.New("invalid request")
 )
 
 type CompletedPart struct {
 	PartNumber int
 	ETag       string
+	// Checksums holds checksum values declared by the client in the
+	// CompleteMultipartUpload XML, keyed by canonical algorithm name.
+	Checksums map[string]string
 }
 
 type PartInfo struct {
-	PartNumber   int
-	ETag         string
-	Size         int64
-	LastModified time.Time
+	PartNumber        int
+	ETag              string
+	Size              int64
+	LastModified      time.Time
+	ChecksumAlgorithm string
+	ChecksumValue     string
 }
 
 type MultipartUploadInfo struct {
@@ -61,12 +71,21 @@ func (s *MultipartStore) SetMaxPendingBytes(limit int64) {
 }
 
 type multipartManifest struct {
-	Bucket      string            `json:"bucket"`
-	Key         string            `json:"key"`
-	ContentType string            `json:"content_type"`
-	Metadata    map[string]string `json:"metadata"`
-	Tags        map[string]string `json:"tags"`
-	CreatedAt   string            `json:"created_at"`
+	Bucket            string                   `json:"bucket"`
+	Key               string                   `json:"key"`
+	ContentType       string                   `json:"content_type"`
+	Metadata          map[string]string        `json:"metadata"`
+	Tags              map[string]string        `json:"tags"`
+	CreatedAt         string                   `json:"created_at"`
+	ChecksumAlgorithm string                   `json:"checksum_algorithm,omitempty"`
+	ChecksumType      string                   `json:"checksum_type,omitempty"`
+	Parts             map[string]multipartPart `json:"parts,omitempty"`
+}
+
+type multipartPart struct {
+	ETag          string `json:"etag,omitempty"`
+	Size          int64  `json:"size,omitempty"`
+	ChecksumValue string `json:"checksum_value,omitempty"`
 }
 
 func NewMultipartStore(root, tmpRoot, metadataSuffix string) (*MultipartStore, error) {
@@ -88,21 +107,50 @@ func NewMultipartStore(root, tmpRoot, metadataSuffix string) (*MultipartStore, e
 }
 
 func (s *MultipartStore) Create(bucket, key, contentType string, meta map[string]string, tags map[string]string) (string, error) {
+	return s.CreateWithChecksum(bucket, key, contentType, meta, tags, "", "")
+}
+
+// CreateWithChecksum creates a multipart upload session and records the
+// checksum algorithm/type that every uploaded part and the final object must
+// use. An empty algorithm means the session has no checksum.
+func (s *MultipartStore) CreateWithChecksum(bucket, key, contentType string, meta map[string]string, tags map[string]string, algorithm, checksumType string) (string, error) {
 	if _, err := ResolveObjectPath(s.root, bucket, key); err != nil {
 		return "", err
 	}
+	canonicalAlgorithm := ""
+	canonicalType := ""
+	if algorithm != "" || checksumType != "" {
+		parsed, ok := checksum.ParseAlgorithm(algorithm)
+		if !ok {
+			return "", checksum.ErrUnsupportedAlgorithm
+		}
+		canonicalAlgorithm = string(parsed)
+		if checksumType == "" {
+			canonicalType = parsed.DefaultType()
+		} else {
+			canonicalType = strings.ToUpper(strings.TrimSpace(checksumType))
+			if !checksum.ValidType(canonicalType) {
+				return "", ErrInvalidRequest
+			}
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	uploadID := uuid.NewString()
 	dir := s.uploadDir(uploadID)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
 	manifest := multipartManifest{
-		Bucket:      bucket,
-		Key:         filepath.ToSlash(key),
-		ContentType: normalizeContentType(contentType, key),
-		Metadata:    cloneStringMap(meta),
-		Tags:        cloneStringMap(tags),
-		CreatedAt:   time.Now().UTC().Format(time.RFC3339),
+		Bucket:            bucket,
+		Key:               filepath.ToSlash(key),
+		ContentType:       normalizeContentType(contentType, key),
+		Metadata:          cloneStringMap(meta),
+		Tags:              cloneStringMap(tags),
+		CreatedAt:         time.Now().UTC().Format(time.RFC3339),
+		ChecksumAlgorithm: canonicalAlgorithm,
+		ChecksumType:      canonicalType,
+		Parts:             map[string]multipartPart{},
 	}
 	if err := s.writeManifest(uploadID, manifest); err != nil {
 		_ = os.RemoveAll(dir)
@@ -112,58 +160,120 @@ func (s *MultipartStore) Create(bucket, key, contentType string, meta map[string
 }
 
 func (s *MultipartStore) UploadPart(uploadID string, partNumber int, r io.Reader) (string, error) {
+	etag, _, err := s.UploadPartWithChecksum(uploadID, partNumber, r, "", "")
+	return etag, err
+}
+
+// UploadPartWithChecksum stores one part. The checksum algorithm comes from
+// the multipart session (created with CreateWithChecksum); requestedAlgorithm
+// and expectedValue come from the UploadPart request headers and must agree
+// with the session algorithm. When an algorithm is active the server always
+// computes and persists the part checksum, even if the client sent only the
+// algorithm header.
+func (s *MultipartStore) UploadPartWithChecksum(uploadID string, partNumber int, r io.Reader, requestedAlgorithm, expectedValue string) (string, string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if partNumber < 1 || partNumber > 10000 {
-		return "", ErrInvalidPartNumber
+		return "", "", ErrInvalidPartNumber
 	}
-	if _, err := s.readManifest(uploadID); err != nil {
-		return "", err
+	manifest, err := s.readManifest(uploadID)
+	if err != nil {
+		return "", "", err
+	}
+	algo := checksum.Algorithm(manifest.ChecksumAlgorithm)
+	if requestedAlgorithm != "" {
+		parsed, ok := checksum.ParseAlgorithm(requestedAlgorithm)
+		if !ok {
+			return "", "", checksum.ErrUnsupportedAlgorithm
+		}
+		if algo != "" && parsed != algo {
+			return "", "", ErrChecksumAlgorithmMismatch
+		}
+		algo = parsed
+		if manifest.ChecksumAlgorithm == "" {
+			manifest.ChecksumAlgorithm = string(parsed)
+			if manifest.ChecksumType == "" {
+				manifest.ChecksumType = parsed.DefaultType()
+			}
+		}
+	}
+	var expectedDigest []byte
+	if expectedValue != "" {
+		if algo == "" {
+			return "", "", ErrInvalidDigest
+		}
+		expectedDigest, err = algo.Decode(expectedValue)
+		if err != nil {
+			return "", "", ErrInvalidDigest
+		}
 	}
 	path := s.partPath(uploadID, partNumber)
 	oldSize := int64(0)
 	if info, err := os.Stat(path); err == nil {
 		oldSize = info.Size()
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", err
+		return "", "", err
 	}
 	available := int64(-1)
 	if s.maxPendingBytes > 0 {
 		pending, err := s.pendingBytesLocked()
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 		available = s.maxPendingBytes - pending + oldSize
 		if available < 0 {
-			return "", ErrMultipartStorageLimit
+			return "", "", ErrMultipartStorageLimit
 		}
 	}
 	tmp := path + ".tmp-" + randomHex(8)
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	h := md5.New()
+	var checksumHasher hash.Hash
+	writers := []io.Writer{f, h}
+	if algo != "" {
+		checksumHasher = algo.NewHash()
+		writers = append(writers, checksumHasher)
+	}
 	reader := r
 	if available >= 0 {
 		reader = io.LimitReader(r, available+1)
 	}
-	written, copyErr := io.Copy(io.MultiWriter(f, h), reader)
+	written, copyErr := io.Copy(io.MultiWriter(writers...), reader)
 	syncErr := f.Sync()
 	closeErr := f.Close()
 	if copyErr != nil || syncErr != nil || closeErr != nil {
 		_ = os.Remove(tmp)
-		return "", firstErr(copyErr, syncErr, closeErr)
+		return "", "", firstErr(copyErr, syncErr, closeErr)
 	}
 	if available >= 0 && written > available {
 		_ = os.Remove(tmp)
-		return "", ErrMultipartStorageLimit
+		return "", "", ErrMultipartStorageLimit
+	}
+	checksumValue := ""
+	if algo != "" {
+		sum := checksumHasher.Sum(nil)
+		if expectedDigest != nil && !bytes.Equal(sum, expectedDigest) {
+			_ = os.Remove(tmp)
+			return "", "", ErrBadDigest
+		}
+		checksumValue = algo.Encode(sum)
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
-		return "", err
+		return "", "", err
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	etag := hex.EncodeToString(h.Sum(nil))
+	if manifest.Parts == nil {
+		manifest.Parts = map[string]multipartPart{}
+	}
+	manifest.Parts[strconv.Itoa(partNumber)] = multipartPart{ETag: etag, Size: written, ChecksumValue: checksumValue}
+	if err := s.writeManifest(uploadID, manifest); err != nil {
+		return "", "", err
+	}
+	return etag, checksumValue, nil
 }
 
 func (s *MultipartStore) pendingBytesLocked() (int64, error) {
@@ -285,6 +395,8 @@ func (s *MultipartStore) prepareTarget(bucket, key string) (string, bool, error)
 }
 
 func (s *MultipartStore) Complete(uploadID string, parts []CompletedPart) (ObjectInfo, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	manifest, err := s.validateParts(uploadID, parts)
 	if err != nil {
 		return ObjectInfo{}, err
@@ -292,6 +404,24 @@ func (s *MultipartStore) Complete(uploadID string, parts []CompletedPart) (Objec
 	target, isMarker, err := s.prepareTarget(manifest.Bucket, manifest.Key)
 	if err != nil {
 		return ObjectInfo{}, err
+	}
+
+	checksumAlgo := checksum.Algorithm(manifest.ChecksumAlgorithm)
+	checksumType := strings.ToUpper(strings.TrimSpace(manifest.ChecksumType))
+	if checksumAlgo != "" {
+		if !checksumAlgo.Valid() {
+			return ObjectInfo{}, checksum.ErrUnsupportedAlgorithm
+		}
+		if checksumType == "" {
+			checksumType = checksumAlgo.DefaultType()
+		}
+		if !checksum.ValidType(checksumType) {
+			return ObjectInfo{}, ErrInvalidRequest
+		}
+	}
+	var compositeHasher hash.Hash
+	if checksumAlgo != "" && checksumType == checksum.TypeComposite {
+		compositeHasher = checksumAlgo.NewHash()
 	}
 
 	var partMD5s []byte
@@ -307,11 +437,26 @@ func (s *MultipartStore) Complete(uploadID string, parts []CompletedPart) (Objec
 		}
 		partMD5s = append(partMD5s, md5Bytes...)
 		total += size
+		if compositeHasher != nil {
+			raw, err := s.partChecksumDigest(uploadID, manifest, part.PartNumber, checksumAlgo)
+			if err != nil {
+				return ObjectInfo{}, err
+			}
+			_, _ = compositeHasher.Write(raw)
+		}
+	}
+	objectChecksumValue := ""
+	if checksumAlgo != "" && checksumType == checksum.TypeComposite {
+		objectChecksumValue = checksumAlgo.Encode(compositeHasher.Sum(nil))
 	}
 
 	if isMarker {
 		if total != 0 {
 			return ObjectInfo{}, ErrInvalidObjectBody
+		}
+		if checksumAlgo != "" && objectChecksumValue == "" {
+			empty := checksumAlgo.NewHash()
+			objectChecksumValue = checksumAlgo.Encode(empty.Sum(nil))
 		}
 		if err := os.MkdirAll(target, 0o755); err != nil {
 			return ObjectInfo{}, err
@@ -319,13 +464,16 @@ func (s *MultipartStore) Complete(uploadID string, parts []CompletedPart) (Objec
 		contentType := normalizeContentType(manifest.ContentType, manifest.Key)
 		metadata := cloneStringMap(manifest.Metadata)
 		if err := WriteSidecar(target, s.metadataSuffix, Sidecar{
-			ETag:        emptyETag,
-			ContentType: contentType,
-			Metadata:    metadata,
-			Tags:        cloneStringMap(manifest.Tags),
-			Size:        0,
-			Directory:   true,
-			UploadedAt:  time.Now().UTC().Format(time.RFC3339),
+			ETag:              emptyETag,
+			ContentType:       contentType,
+			Metadata:          metadata,
+			Tags:              cloneStringMap(manifest.Tags),
+			Size:              0,
+			Directory:         true,
+			UploadedAt:        time.Now().UTC().Format(time.RFC3339),
+			ChecksumAlgorithm: string(checksumAlgo),
+			ChecksumValue:     objectChecksumValue,
+			ChecksumType:      checksumType,
 		}); err != nil {
 			return ObjectInfo{}, err
 		}
@@ -337,12 +485,15 @@ func (s *MultipartStore) Complete(uploadID string, parts []CompletedPart) (Objec
 			return ObjectInfo{}, err
 		}
 		return ObjectInfo{
-			Key:          filepath.ToSlash(manifest.Key),
-			Size:         0,
-			ETag:         emptyETag,
-			LastModified: stat.ModTime().UTC(),
-			ContentType:  contentType,
-			Metadata:     metadata,
+			Key:               filepath.ToSlash(manifest.Key),
+			Size:              0,
+			ETag:              emptyETag,
+			LastModified:      stat.ModTime().UTC(),
+			ContentType:       contentType,
+			Metadata:          metadata,
+			ChecksumAlgorithm: string(checksumAlgo),
+			ChecksumValue:     objectChecksumValue,
+			ChecksumType:      checksumType,
 		}, nil
 	}
 
@@ -354,6 +505,12 @@ func (s *MultipartStore) Complete(uploadID string, parts []CompletedPart) (Objec
 	if err != nil {
 		return ObjectInfo{}, err
 	}
+	var fullHasher hash.Hash
+	writers := []io.Writer{out}
+	if checksumAlgo != "" && checksumType == checksum.TypeFullObject {
+		fullHasher = checksumAlgo.NewHash()
+		writers = append(writers, fullHasher)
+	}
 	for _, part := range parts {
 		partPath := s.partPath(uploadID, part.PartNumber)
 		in, err := os.Open(partPath)
@@ -362,7 +519,7 @@ func (s *MultipartStore) Complete(uploadID string, parts []CompletedPart) (Objec
 			_ = os.Remove(tmp)
 			return ObjectInfo{}, err
 		}
-		_, copyErr := io.Copy(out, in)
+		_, copyErr := io.Copy(io.MultiWriter(writers...), in)
 		closeErr := in.Close()
 		if copyErr != nil || closeErr != nil {
 			_ = out.Close()
@@ -375,6 +532,9 @@ func (s *MultipartStore) Complete(uploadID string, parts []CompletedPart) (Objec
 	if syncErr != nil || closeErr != nil {
 		_ = os.Remove(tmp)
 		return ObjectInfo{}, firstErr(syncErr, closeErr)
+	}
+	if fullHasher != nil {
+		objectChecksumValue = checksumAlgo.Encode(fullHasher.Sum(nil))
 	}
 
 	if err := os.Rename(tmp, target); err != nil {
@@ -389,12 +549,15 @@ func (s *MultipartStore) Complete(uploadID string, parts []CompletedPart) (Objec
 	etag := hex.EncodeToString(etagSum[:]) + "-" + strconv.Itoa(len(parts))
 	metadata := cloneStringMap(manifest.Metadata)
 	if err := WriteSidecar(target, s.metadataSuffix, Sidecar{
-		ETag:        etag,
-		ContentType: normalizeContentType(manifest.ContentType, manifest.Key),
-		Metadata:    metadata,
-		Tags:        cloneStringMap(manifest.Tags),
-		Size:        total,
-		UploadedAt:  time.Now().UTC().Format(time.RFC3339),
+		ETag:              etag,
+		ContentType:       normalizeContentType(manifest.ContentType, manifest.Key),
+		Metadata:          metadata,
+		Tags:              cloneStringMap(manifest.Tags),
+		Size:              total,
+		UploadedAt:        time.Now().UTC().Format(time.RFC3339),
+		ChecksumAlgorithm: string(checksumAlgo),
+		ChecksumValue:     objectChecksumValue,
+		ChecksumType:      checksumType,
 	}); err != nil {
 		return ObjectInfo{}, err
 	}
@@ -402,13 +565,40 @@ func (s *MultipartStore) Complete(uploadID string, parts []CompletedPart) (Objec
 		return ObjectInfo{}, err
 	}
 	return ObjectInfo{
-		Key:          filepath.ToSlash(manifest.Key),
-		Size:         total,
-		ETag:         etag,
-		LastModified: stat.ModTime().UTC(),
-		ContentType:  normalizeContentType(manifest.ContentType, manifest.Key),
-		Metadata:     metadata,
+		Key:               filepath.ToSlash(manifest.Key),
+		Size:              total,
+		ETag:              etag,
+		LastModified:      stat.ModTime().UTC(),
+		ContentType:       normalizeContentType(manifest.ContentType, manifest.Key),
+		Metadata:          metadata,
+		ChecksumAlgorithm: string(checksumAlgo),
+		ChecksumValue:     objectChecksumValue,
+		ChecksumType:      checksumType,
 	}, nil
+}
+
+// partChecksumDigest returns the raw digest of a part for composite checksum
+// computation. It prefers the digest persisted at UploadPart time and falls
+// back to hashing the part file for older manifests.
+func (s *MultipartStore) partChecksumDigest(uploadID string, manifest multipartManifest, partNumber int, algo checksum.Algorithm) ([]byte, error) {
+	if record, ok := manifest.Parts[strconv.Itoa(partNumber)]; ok && record.ChecksumValue != "" {
+		if raw, err := algo.Decode(record.ChecksumValue); err == nil {
+			return raw, nil
+		}
+	}
+	f, err := os.Open(s.partPath(uploadID, partNumber))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrInvalidPart
+		}
+		return nil, err
+	}
+	defer f.Close()
+	h := algo.NewHash()
+	if _, err := io.Copy(h, f); err != nil {
+		return nil, err
+	}
+	return h.Sum(nil), nil
 }
 
 func (s *MultipartStore) Abort(uploadID string) error {
@@ -426,7 +616,8 @@ func (s *MultipartStore) Abort(uploadID string) error {
 }
 
 func (s *MultipartStore) ListParts(uploadID string) ([]PartInfo, error) {
-	if _, err := s.readManifest(uploadID); err != nil {
+	manifest, err := s.readManifest(uploadID)
+	if err != nil {
 		return nil, err
 	}
 	entries, err := os.ReadDir(s.uploadDir(uploadID))
@@ -451,7 +642,14 @@ func (s *MultipartStore) ListParts(uploadID string) ([]PartInfo, error) {
 		if err != nil {
 			return nil, err
 		}
-		parts = append(parts, PartInfo{PartNumber: n, ETag: etag, Size: size, LastModified: info.ModTime().UTC()})
+		part := PartInfo{
+			PartNumber: n, ETag: etag, Size: size, LastModified: info.ModTime().UTC(),
+			ChecksumAlgorithm: manifest.ChecksumAlgorithm,
+		}
+		if record, ok := manifest.Parts[strconv.Itoa(n)]; ok {
+			part.ChecksumValue = record.ChecksumValue
+		}
+		parts = append(parts, part)
 	}
 	sort.Slice(parts, func(i, j int) bool { return parts[i].PartNumber < parts[j].PartNumber })
 	return parts, nil
@@ -572,6 +770,19 @@ func (s *MultipartStore) validateParts(uploadID string, parts []CompletedPart) (
 			}
 			return multipartManifest{}, err
 		}
+		record := manifest.Parts[strconv.Itoa(part.PartNumber)]
+		for algoName, declared := range part.Checksums {
+			algo, ok := checksum.ParseAlgorithm(algoName)
+			if !ok {
+				return multipartManifest{}, checksum.ErrUnsupportedAlgorithm
+			}
+			if manifest.ChecksumAlgorithm != "" && string(algo) != manifest.ChecksumAlgorithm {
+				return multipartManifest{}, ErrInvalidPart
+			}
+			if record.ChecksumValue == "" || strings.TrimSpace(declared) != record.ChecksumValue {
+				return multipartManifest{}, ErrInvalidPart
+			}
+		}
 		last = part.PartNumber
 	}
 	return manifest, nil
@@ -597,6 +808,9 @@ func (s *MultipartStore) readManifest(uploadID string) (multipartManifest, error
 	}
 	if manifest.Tags == nil {
 		manifest.Tags = map[string]string{}
+	}
+	if manifest.Parts == nil {
+		manifest.Parts = map[string]multipartPart{}
 	}
 	return manifest, nil
 }

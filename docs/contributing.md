@@ -24,6 +24,17 @@ panel/node 分发合同和本地 PKI 启动路径可用以下脚本验证：
 
 真实容器注册流程按 [Docker 部署文档](docker-deployment.md)的顺序执行。需要验证 S3 CRUD 时，先在 panel 为目标节点创建 credential、发布期望状态并等待 node 应用，再把返回的 access/secret 用于 `scripts/smoke-test.sh`；不要再使用单体的 `-seed-access-key` 启动参数。
 
+### S3 标准行为集成测试（AWS SDK / CLI）
+
+根模块的 `go test ./...` 已包含真实 HTTP 路由测试（条件请求、校验和、aws-chunked、Multipart、GetObjectAttributes）。AWS SDK v2 与 AWS CLI 冒烟放在独立模块，需要 Go 1.24+ 和本机 `aws` CLI：
+
+```bash
+cd tests/awssdk
+GOPROXY=off go test ./... -count=1 -v
+```
+
+该模块用临时目录启动真实 S3 路由和测试凭据，覆盖 SDK 的非 seekable 流式上传、SDK Multipart 校验和，以及 `aws s3api` / `aws s3 cp` 的校验和、条件请求、stdin 管道和 >10MB 分片上传下载；测试结束会删除临时对象并校验前缀下列表为空。
+
 ## 代码结构
 
 ```text
