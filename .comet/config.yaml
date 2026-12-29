@@ -9,10 +9,10 @@ workflows:
 # 是否启用只读的环境感知恢复探针，同时作用于 Native 和 Classic；设为 false 可关闭自动工作流恢复。
 # ambient_resume: true | false
 ambient_resume: true
+# 当前项目的个人记忆注入策略。
 # 当前项目的个人记忆自动学习与注入策略。
 memory:
   # 是否允许当前项目通过工作流事件自动沉淀新的个人记忆。
-  # 可选值：true | false
   learning: true
   # 是否允许当前项目把个人记忆自动注入 Agent 上下文。
   # 可选值：true | false
@@ -54,3 +54,6 @@ classic:
   # Classic 阶段通过后是否自动进入下一阶段。
   # 可选值：true | false
   auto_transition: true
+# 是否生成可直接打开的 HTML 变更说明，同时作用于 Native 和 Classic；开启会增加讲解内容的 token 消耗。
+# change_walkthrough: true | false（默认 true）
+change_walkthrough: true

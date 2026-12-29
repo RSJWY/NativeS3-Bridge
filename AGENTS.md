@@ -4,14 +4,17 @@
 
 ## Comet Ambient Resume
 
-在这个仓库中，开始处理需要改动或调查的任务前，如果可能存在活跃 Comet workflow，把当前用户请求传入只读探针：`comet resume-probe . --stdin --json`。
+在这个仓库中，开始处理需要改动或调查的任务前，如果可能存在活跃 Comet workflow，先复用仍能定位原流程、change 和执行工作区的 continuation。压缩或交接时保留平台提供的会话启动目录和当前动作。
+- 缺少有效续行信息时，将平台提供的会话启动目录代入 `comet resume-probe "<agent-session-start-directory>" --stdin --json`，通过 stdin 传入用户原话。只有核实工具仍在启动目录时才可简写为 `comet resume-probe . --stdin --json`。缺少启动目录时不要猜测或扫描其他仓库。明确请求恢复时说明缺少目录，普通任务按原规则处理。
+- 用返回的 `projectRoot` 定位配置与 change。按 `resume.projectRoot` 或当前 Runtime 指定的工作区执行原命令。切换子仓进行编译、编辑或 Git 操作时保留原项目。
 
 - 如果用户通过宿主明确调用任意 Comet Skill（例如 `@comet`、`/comet`、`@comet-native` 或 `/comet-hotfix`），显式调用优先于本恢复协议；不要运行 resume probe，直接进入被调用的 Skill。
 - 如果用户通过宿主明确调用的是非 Comet 的 Skill 或斜杠命令，任务意图已由该调用明确：不要运行 resume probe，直接执行该 Skill。
 - 如果你正在 Comet 流程内（包括正在等待用户回复你在流程中提出的问题），不要运行 resume probe；把这类回复（例如方案/选项选择）当作当前 change 的继续，直接按用户的选择推进。
-- 只信任返回的 `workflow`、`skill` 和 `entrySource`；它们只由项目配置或无配置兼容回退决定。不得扫描或切换另一套 workflow。
-- 如果 probe 返回 `auto_resume`，简短说明选中的 active change，并进入 `nextCommand` 指向的永久入口。不要把状态命令当作恢复入口直接推进。
-- 如果 probe 返回 `ask_user`，只问一个简短问题并等待用户回复。
+- 选择工作流时，只信任返回的 `workflow`、`skill` 和 `entrySource`。不得扫描或切换另一套 workflow。
+- 返回 `auto_resume` 时，简短说明选中的需求，进入 `nextCommand` 指向的永久入口，并沿用 `resume` 中的工作区和下一步。已有信息足够时直接使用，缺少当前动作详情时再查状态。
+- 返回 `ask_user` 时，优先采用已有的 `resume.question` 和选项，调用当前会话匹配的单选卡、多选卡或业务审批卡。确认是否恢复一个候选时用单选卡。当前问题没有匹配工具时才用文字。收到实际答复后再继续。
+- `reasonCode: ambient-resume-confirmation-required` 表示发现了相关 change，但本会话尚未确认进入。展示名称和阶段，询问本次是否继续该流程；收到确认后直接加载返回的 `skill`，无需再次扫描。拒绝时按普通任务处理，保留原 change、selection、批准和阶段写入约束。
 - 如果当前请求未明确调用 Comet Skill，且 probe 返回 `out_of_scope` 或 `none`，不要进入 Comet workflow。
 - `out_of_scope` 或 `none` 只表示不要因为这个新请求进入 Comet workflow；它绝不表示要暂停或退出一个已在进行的 Comet 流程。
 - 如果配置或状态无效且没有 `nextCommand`，停止并报告原因；不要猜测另一个 workflow。

@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"/opt/NativeS3-Bridge/.agents/skills/comet/scripts/comet-hook-router.mjs\" --platform \"codex\" --project-root \"/opt/NativeS3-Bridge\""
+            "command": "node -e \"const p=require('node:path'),fs=require('node:fs');const [script,,platform]=process.argv.slice(1);const fail=()=>{console.error('Comet Router unavailable. At the project root run comet update . --scope project --platform '+platform+' --current-project or comet init . --scope project --platform '+platform+' for a new checkout.');process.exit(2)};let root=process.cwd();const has=name=>fs.existsSync(p.join(root,name));while(!has('.git')){const parent=p.dirname(root);if(root===parent)fail();root=parent};if(!has(script))fail();const r=require('node:child_process').spawnSync(process.execPath,[p.join(root,script),'--platform',platform,'--project-root',root],{stdio:'inherit'});process.exit(r.status??2)\" -- ./.agents/skills/comet/scripts/comet-hook-router.mjs --platform codex --project-root ."
           }
         ]
       }
