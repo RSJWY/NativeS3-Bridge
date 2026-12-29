@@ -424,7 +424,7 @@ func TestSDKMultipartChecksumSHA256Composite(t *testing.T) {
 	raw1, _ := checksum.SHA256.Decode(digest1)
 	raw2, _ := checksum.SHA256.Decode(digest2)
 	sum := sha256.Sum256(append(append([]byte{}, raw1...), raw2...))
-	wantComposite := base64.StdEncoding.EncodeToString(sum[:])
+	wantComposite := base64.StdEncoding.EncodeToString(sum[:]) + "-2"
 	completeOut, err := env.client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
 		Bucket:   aws.String(env.bucket),
 		Key:      aws.String("sdk/multi.bin"),
@@ -436,6 +436,25 @@ func TestSDKMultipartChecksumSHA256Composite(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("CompleteMultipartUpload: %v", err)
+	}
+	getOut, err := env.client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket:       aws.String(env.bucket),
+		Key:          aws.String("sdk/multi.bin"),
+		ChecksumMode: s3types.ChecksumModeEnabled,
+	})
+	if err != nil {
+		t.Fatalf("GetObject after multipart: %v", err)
+	}
+	defer getOut.Body.Close()
+	body, err := io.ReadAll(getOut.Body)
+	if err != nil {
+		t.Fatalf("read multipart object with SDK checksum validation enabled: %v", err)
+	}
+	if string(body) != string(part1)+string(part2) {
+		t.Fatalf("multipart body = %q", body)
+	}
+	if got := aws.ToString(getOut.ChecksumSHA256); got != wantComposite {
+		t.Fatalf("GetObject checksum = %q, want %q", got, wantComposite)
 	}
 	if got := aws.ToString(completeOut.ChecksumSHA256); got != wantComposite {
 		t.Fatalf("CompleteMultipartUpload checksum = %q, want %q", got, wantComposite)

@@ -45,11 +45,11 @@ func normalizeETagValue(etag string) string {
 	return value
 }
 
-func parseETagCondition(raw string) etagCondition {
+func parseETagCondition(raw string, strong bool) etagCondition {
 	var condition etagCondition
 	for _, part := range strings.Split(raw, ",") {
 		value := strings.TrimSpace(part)
-		if value == "" {
+		if value == "" || (strong && strings.HasPrefix(value, "W/")) {
 			continue
 		}
 		if value == "*" {
@@ -92,7 +92,7 @@ func evaluateConditions(r *http.Request, info *storage.ObjectInfo, method string
 	exists := info != nil
 
 	if raw, ok := headerValue(r, "If-Match"); ok {
-		condition := parseETagCondition(raw)
+		condition := parseETagCondition(raw, true)
 		if !exists || !condition.matches(info.ETag) {
 			return conditionPreconditionFailed
 		}
@@ -105,7 +105,7 @@ func evaluateConditions(r *http.Request, info *storage.ObjectInfo, method string
 	}
 
 	if raw, ok := headerValue(r, "If-None-Match"); ok {
-		condition := parseETagCondition(raw)
+		condition := parseETagCondition(raw, false)
 		if exists && condition.matches(info.ETag) {
 			if method == http.MethodGet || method == http.MethodHead {
 				return conditionNotModified

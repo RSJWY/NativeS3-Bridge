@@ -40,6 +40,13 @@ type CompletedPart struct {
 	Checksums map[string]string
 }
 
+// MultipartChecksum carries the checksum expectations supplied at completion.
+type MultipartChecksum struct {
+	Algorithm checksum.Algorithm
+	Value     string
+	Type      string
+}
+
 type PartInfo struct {
 	PartNumber        int
 	ETag              string
@@ -164,30 +171,32 @@ func (s *MultipartStore) UploadPart(uploadID string, partNumber int, r io.Reader
 	return etag, err
 }
 
-// UploadPartWithChecksum stores one part. The checksum algorithm comes from
-// the multipart session (created with CreateWithChecksum); requestedAlgorithm
-// and expectedValue come from the UploadPart request headers and must agree
-// with the session algorithm. When an algorithm is active the server always
-// computes and persists the part checksum, even if the client sent only the
-// algorithm header.
 func (s *MultipartStore) UploadPartWithChecksum(uploadID string, partNumber int, r io.Reader, requestedAlgorithm, expectedValue string) (string, string, error) {
+	part, err := s.StorePart(uploadID, partNumber, r, requestedAlgorithm, expectedValue)
+	return part.ETag, part.ChecksumValue, err
+}
+
+// StorePart stores one part and returns its ETag and checksum. If the
+// session already specifies an algorithm, any algorithm supplied by the
+// request must match it. The computed checksum is saved with the part.
+func (s *MultipartStore) StorePart(uploadID string, partNumber int, r io.Reader, requestedAlgorithm, expectedValue string) (PartInfo, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if partNumber < 1 || partNumber > 10000 {
-		return "", "", ErrInvalidPartNumber
+		return PartInfo{}, ErrInvalidPartNumber
 	}
 	manifest, err := s.readManifest(uploadID)
 	if err != nil {
-		return "", "", err
+		return PartInfo{}, err
 	}
 	algo := checksum.Algorithm(manifest.ChecksumAlgorithm)
 	if requestedAlgorithm != "" {
 		parsed, ok := checksum.ParseAlgorithm(requestedAlgorithm)
 		if !ok {
-			return "", "", checksum.ErrUnsupportedAlgorithm
+			return PartInfo{}, checksum.ErrUnsupportedAlgorithm
 		}
 		if algo != "" && parsed != algo {
-			return "", "", ErrChecksumAlgorithmMismatch
+			return PartInfo{}, ErrChecksumAlgorithmMismatch
 		}
 		algo = parsed
 		if manifest.ChecksumAlgorithm == "" {
@@ -200,11 +209,11 @@ func (s *MultipartStore) UploadPartWithChecksum(uploadID string, partNumber int,
 	var expectedDigest []byte
 	if expectedValue != "" {
 		if algo == "" {
-			return "", "", ErrInvalidDigest
+			return PartInfo{}, ErrInvalidDigest
 		}
 		expectedDigest, err = algo.Decode(expectedValue)
 		if err != nil {
-			return "", "", ErrInvalidDigest
+			return PartInfo{}, ErrInvalidDigest
 		}
 	}
 	path := s.partPath(uploadID, partNumber)
@@ -212,23 +221,23 @@ func (s *MultipartStore) UploadPartWithChecksum(uploadID string, partNumber int,
 	if info, err := os.Stat(path); err == nil {
 		oldSize = info.Size()
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", "", err
+		return PartInfo{}, err
 	}
 	available := int64(-1)
 	if s.maxPendingBytes > 0 {
 		pending, err := s.pendingBytesLocked()
 		if err != nil {
-			return "", "", err
+			return PartInfo{}, err
 		}
 		available = s.maxPendingBytes - pending + oldSize
 		if available < 0 {
-			return "", "", ErrMultipartStorageLimit
+			return PartInfo{}, ErrMultipartStorageLimit
 		}
 	}
 	tmp := path + ".tmp-" + randomHex(8)
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
-		return "", "", err
+		return PartInfo{}, err
 	}
 	h := md5.New()
 	var checksumHasher hash.Hash
@@ -246,24 +255,24 @@ func (s *MultipartStore) UploadPartWithChecksum(uploadID string, partNumber int,
 	closeErr := f.Close()
 	if copyErr != nil || syncErr != nil || closeErr != nil {
 		_ = os.Remove(tmp)
-		return "", "", firstErr(copyErr, syncErr, closeErr)
+		return PartInfo{}, firstErr(copyErr, syncErr, closeErr)
 	}
 	if available >= 0 && written > available {
 		_ = os.Remove(tmp)
-		return "", "", ErrMultipartStorageLimit
+		return PartInfo{}, ErrMultipartStorageLimit
 	}
 	checksumValue := ""
 	if algo != "" {
 		sum := checksumHasher.Sum(nil)
 		if expectedDigest != nil && !bytes.Equal(sum, expectedDigest) {
 			_ = os.Remove(tmp)
-			return "", "", ErrBadDigest
+			return PartInfo{}, ErrBadDigest
 		}
 		checksumValue = algo.Encode(sum)
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
-		return "", "", err
+		return PartInfo{}, err
 	}
 	etag := hex.EncodeToString(h.Sum(nil))
 	if manifest.Parts == nil {
@@ -271,9 +280,12 @@ func (s *MultipartStore) UploadPartWithChecksum(uploadID string, partNumber int,
 	}
 	manifest.Parts[strconv.Itoa(partNumber)] = multipartPart{ETag: etag, Size: written, ChecksumValue: checksumValue}
 	if err := s.writeManifest(uploadID, manifest); err != nil {
-		return "", "", err
+		return PartInfo{}, err
 	}
-	return etag, checksumValue, nil
+	return PartInfo{
+		PartNumber: partNumber, ETag: etag, Size: written,
+		ChecksumAlgorithm: string(algo), ChecksumValue: checksumValue,
+	}, nil
 }
 
 func (s *MultipartStore) pendingBytesLocked() (int64, error) {
@@ -395,6 +407,10 @@ func (s *MultipartStore) prepareTarget(bucket, key string) (string, bool, error)
 }
 
 func (s *MultipartStore) Complete(uploadID string, parts []CompletedPart) (ObjectInfo, error) {
+	return s.CompleteWithChecksum(uploadID, parts, MultipartChecksum{})
+}
+
+func (s *MultipartStore) CompleteWithChecksum(uploadID string, parts []CompletedPart, expected MultipartChecksum) (ObjectInfo, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	manifest, err := s.validateParts(uploadID, parts)
@@ -418,6 +434,12 @@ func (s *MultipartStore) Complete(uploadID string, parts []CompletedPart) (Objec
 		if !checksum.ValidType(checksumType) {
 			return ObjectInfo{}, ErrInvalidRequest
 		}
+	}
+	if expected.Algorithm != "" && expected.Algorithm != checksumAlgo {
+		return ObjectInfo{}, ErrChecksumAlgorithmMismatch
+	}
+	if expected.Type != "" && expected.Type != checksumType {
+		return ObjectInfo{}, ErrBadDigest
 	}
 	var compositeHasher hash.Hash
 	if checksumAlgo != "" && checksumType == checksum.TypeComposite {
@@ -446,8 +468,12 @@ func (s *MultipartStore) Complete(uploadID string, parts []CompletedPart) (Objec
 		}
 	}
 	objectChecksumValue := ""
-	if checksumAlgo != "" && checksumType == checksum.TypeComposite {
-		objectChecksumValue = checksumAlgo.Encode(compositeHasher.Sum(nil))
+	if compositeHasher != nil {
+		rawValue := checksumAlgo.Encode(compositeHasher.Sum(nil))
+		objectChecksumValue = rawValue + "-" + strconv.Itoa(len(parts))
+		if expected.Value != "" && expected.Value != rawValue && expected.Value != objectChecksumValue {
+			return ObjectInfo{}, ErrBadDigest
+		}
 	}
 
 	if isMarker {
@@ -457,6 +483,9 @@ func (s *MultipartStore) Complete(uploadID string, parts []CompletedPart) (Objec
 		if checksumAlgo != "" && objectChecksumValue == "" {
 			empty := checksumAlgo.NewHash()
 			objectChecksumValue = checksumAlgo.Encode(empty.Sum(nil))
+			if expected.Value != "" && expected.Value != objectChecksumValue {
+				return ObjectInfo{}, ErrBadDigest
+			}
 		}
 		if err := os.MkdirAll(target, 0o755); err != nil {
 			return ObjectInfo{}, err
@@ -505,6 +534,7 @@ func (s *MultipartStore) Complete(uploadID string, parts []CompletedPart) (Objec
 	if err != nil {
 		return ObjectInfo{}, err
 	}
+	defer os.Remove(tmp)
 	var fullHasher hash.Hash
 	writers := []io.Writer{out}
 	if checksumAlgo != "" && checksumType == checksum.TypeFullObject {
@@ -516,29 +546,29 @@ func (s *MultipartStore) Complete(uploadID string, parts []CompletedPart) (Objec
 		in, err := os.Open(partPath)
 		if err != nil {
 			_ = out.Close()
-			_ = os.Remove(tmp)
 			return ObjectInfo{}, err
 		}
 		_, copyErr := io.Copy(io.MultiWriter(writers...), in)
 		closeErr := in.Close()
 		if copyErr != nil || closeErr != nil {
 			_ = out.Close()
-			_ = os.Remove(tmp)
 			return ObjectInfo{}, firstErr(copyErr, closeErr)
+		}
+	}
+	if fullHasher != nil {
+		objectChecksumValue = checksumAlgo.Encode(fullHasher.Sum(nil))
+		if expected.Value != "" && expected.Value != objectChecksumValue {
+			_ = out.Close()
+			return ObjectInfo{}, ErrBadDigest
 		}
 	}
 	syncErr := out.Sync()
 	closeErr := out.Close()
 	if syncErr != nil || closeErr != nil {
-		_ = os.Remove(tmp)
 		return ObjectInfo{}, firstErr(syncErr, closeErr)
-	}
-	if fullHasher != nil {
-		objectChecksumValue = checksumAlgo.Encode(fullHasher.Sum(nil))
 	}
 
 	if err := os.Rename(tmp, target); err != nil {
-		_ = os.Remove(tmp)
 		return ObjectInfo{}, err
 	}
 	stat, err := os.Stat(target)

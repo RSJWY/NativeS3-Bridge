@@ -493,6 +493,34 @@ type attributesXML struct {
 	} `xml:"Checksum"`
 }
 
+func TestETagConditionsWithWeakTagsAndRanges(t *testing.T) {
+	env := newStandardTestEnv(t)
+	resp, body := env.put("conditional-range.bin", "data", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("seed put = %d %s", resp.StatusCode, body)
+	}
+	etag := resp.Header.Get("ETag")
+	weakETag := "W/" + etag
+	tests := []struct {
+		name    string
+		headers map[string]string
+		status  int
+	}{
+		{"weak If-Match", map[string]string{"If-Match": weakETag}, http.StatusPreconditionFailed},
+		{"weak If-None-Match", map[string]string{"If-None-Match": weakETag}, http.StatusNotModified},
+		{"cached object with unsatisfiable range", map[string]string{"If-None-Match": etag, "Range": "bytes=100-"}, http.StatusNotModified},
+		{"still unsatisfiable when preconditions pass", map[string]string{"If-Match": etag, "Range": "bytes=100-"}, http.StatusRequestedRangeNotSatisfiable},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, body := env.get("conditional-range.bin", tc.headers)
+			if resp.StatusCode != tc.status {
+				t.Fatalf("GET = %d, want %d; body=%s", resp.StatusCode, tc.status, body)
+			}
+		})
+	}
+}
+
 func TestGetObjectAttributes(t *testing.T) {
 	env := newStandardTestEnv(t)
 	payload := []byte("hello world\n")
@@ -618,6 +646,15 @@ func TestAwsChunkedTrailerChecksumRoundTripAndTamper(t *testing.T) {
 	if got := head.Header.Get("x-amz-checksum-crc64nvme"); got != digest {
 		t.Fatalf("HEAD checksum after chunked upload = %q, want %q", got, digest)
 	}
+	t.Run("content encoding only", func(t *testing.T) {
+		resp, body := env.do(http.MethodPut, "/test-bucket/chunked-encoding.bin", bytes.NewReader(frame), map[string]string{
+			"Content-Encoding": "aws-chunked",
+			"x-amz-trailer":    "x-amz-checksum-crc64nvme",
+		})
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("x-amz-checksum-crc64nvme") != digest {
+			t.Fatalf("chunked PUT with Content-Encoding only = %d, checksum %q, body %s", resp.StatusCode, resp.Header.Get("x-amz-checksum-crc64nvme"), body)
+		}
+	})
 
 	// Tampered trailer checksum (valid base64 of a different digest) -> BadDigest.
 	other := checksum.CRC64NVME.NewHash()
@@ -888,7 +925,7 @@ func TestMultipartChecksumSHA256Composite(t *testing.T) {
 	// rejected before the object is assembled.
 	raw1, _ := checksum.SHA256.Decode(digest1)
 	raw2, _ := checksum.SHA256.Decode(digest2)
-	composite := checksum.SHA256.Encode(sha256Sum(append(append([]byte{}, raw1...), raw2...)))
+	composite := checksum.SHA256.Encode(sha256Sum(append(append([]byte{}, raw1...), raw2...))) + "-2"
 	wrongDeclared := checksum.SHA256.Encode(sha256Sum([]byte("wrong part")))
 	badComplete := "<CompleteMultipartUpload>" +
 		completePartXML(1, resp1.Header.Get("ETag"), "ChecksumSHA256", wrongDeclared) +
@@ -906,7 +943,11 @@ func TestMultipartChecksumSHA256Composite(t *testing.T) {
 		completePartXML(1, resp1.Header.Get("ETag"), "ChecksumSHA256", digest1) +
 		completePartXML(2, resp2.Header.Get("ETag"), "ChecksumSHA256", digest2) +
 		"</CompleteMultipartUpload>"
-	resp, body = env.completeMultipart("multi-sha.bin", uploadID, complete)
+	completePath := "/test-bucket/multi-sha.bin?uploadId=" + uploadID
+	resp, body = env.do(http.MethodPost, completePath, strings.NewReader(complete), map[string]string{
+		"x-amz-checksum-sha256": composite,
+		"x-amz-checksum-type":   "COMPOSITE",
+	})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("CompleteMultipartUpload = %d %s", resp.StatusCode, body)
 	}
@@ -951,6 +992,20 @@ func TestMultipartChecksumSHA256Composite(t *testing.T) {
 	}
 }
 
+func TestUploadPartReturnsChecksumFromSession(t *testing.T) {
+	env := newStandardTestEnv(t)
+	const key, payload = "session-checksum.bin", "part"
+	uploadID := env.startMultipart(key, map[string]string{"x-amz-checksum-algorithm": "CRC64NVME"})
+	resp, body := env.uploadPart(key, uploadID, 1, payload, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("UploadPart = %d %s", resp.StatusCode, body)
+	}
+	want := checksum.CRC64NVME.Encode(crc64Of([]byte(payload)))
+	if got := resp.Header.Get("x-amz-checksum-crc64nvme"); got != want {
+		t.Fatalf("UploadPart checksum = %q, want %q", got, want)
+	}
+}
+
 func TestMultipartChecksumCRC64NVMEIsFullObject(t *testing.T) {
 	env := newStandardTestEnv(t)
 	uploadID := env.startMultipart("multi-crc.bin", map[string]string{
@@ -981,7 +1036,37 @@ func TestMultipartChecksumCRC64NVMEIsFullObject(t *testing.T) {
 		completePartXML(1, resp1.Header.Get("ETag"), "ChecksumCRC64NVME", digest1) +
 		completePartXML(2, resp2.Header.Get("ETag"), "ChecksumCRC64NVME", digest2) +
 		"</CompleteMultipartUpload>"
-	resp, body := env.completeMultipart("multi-crc.bin", uploadID, complete)
+	completePath := "/test-bucket/multi-crc.bin?uploadId=" + uploadID
+	if resp, body := env.put("multi-crc.bin", "prior contents", nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("seed existing object = %d %s", resp.StatusCode, body)
+	}
+	rejected := []struct {
+		name    string
+		headers map[string]string
+		code    string
+	}{
+		{"wrong digest", map[string]string{"x-amz-checksum-crc64nvme": digest1}, "BadDigest"},
+		{"invalid digest", map[string]string{"x-amz-checksum-crc64nvme": "invalid"}, "InvalidDigest"},
+		{"wrong type", map[string]string{"x-amz-checksum-type": "COMPOSITE"}, "BadDigest"},
+	}
+	for _, tc := range rejected {
+		if !t.Run(tc.name, func(t *testing.T) {
+			resp, body := env.do(http.MethodPost, completePath, strings.NewReader(complete), tc.headers)
+			if resp.StatusCode != http.StatusBadRequest || errorCode(body) != tc.code {
+				t.Fatalf("CompleteMultipartUpload = %d/%s, want 400/%s; body=%s", resp.StatusCode, errorCode(body), tc.code, body)
+			}
+			_, current := env.get("multi-crc.bin", nil)
+			if string(current) != "prior contents" {
+				t.Fatalf("rejected completion changed existing object to %q", current)
+			}
+		}) {
+			return
+		}
+	}
+	resp, body := env.do(http.MethodPost, completePath, strings.NewReader(complete), map[string]string{
+		"x-amz-checksum-crc64nvme": fullDigest,
+		"x-amz-checksum-type":      "FULL_OBJECT",
+	})
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("CompleteMultipartUpload = %d %s", resp.StatusCode, body)
 	}
@@ -1126,6 +1211,21 @@ func TestCopyObjectWithChecksum(t *testing.T) {
 	if got := head.Header.Get("x-amz-checksum-sha256"); got != want {
 		t.Fatalf("destination checksum = %q, want %q", got, want)
 	}
+	t.Run("inherit source checksum", func(t *testing.T) {
+		resp, body := env.do(http.MethodPut, "/test-bucket/copy-checksum-inherited.bin", nil, map[string]string{
+			"x-amz-copy-source": "/test-bucket/copy-checksum-dst.bin",
+		})
+		var result copyObjectResultXML
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("CopyObject = %d %s", resp.StatusCode, body)
+		}
+		if err := xml.Unmarshal(body, &result); err != nil {
+			t.Fatalf("parse copy result: %v", err)
+		}
+		if result.ChecksumSHA256 != want || result.ChecksumType != "FULL_OBJECT" {
+			t.Fatalf("inherited checksum = %q/%q, want %q/FULL_OBJECT", result.ChecksumSHA256, result.ChecksumType, want)
+		}
+	})
 	// Copy with an explicit wrong checksum value fails and does not create the
 	// destination object.
 	wrong := base64.StdEncoding.EncodeToString(make([]byte, sha256.Size))

@@ -82,6 +82,39 @@ func TestFileBackendChecksumAlgorithmOnlyServerComputes(t *testing.T) {
 	}
 }
 
+func TestFileBackendReadsLegacyCompositeChecksum(t *testing.T) {
+	root := t.TempDir()
+	backend, err := NewFileBackend(root)
+	if err != nil {
+		t.Fatalf("new backend: %v", err)
+	}
+	const bucket, key = "test-bucket", "legacy.bin"
+	if _, err := backend.PutObject(bucket, key, strings.NewReader("part 1part 2"), ""); err != nil {
+		t.Fatalf("seed object: %v", err)
+	}
+	part1 := sha256.Sum256([]byte("part 1"))
+	part2 := sha256.Sum256([]byte("part 2"))
+	composite := sha256.Sum256(append(part1[:], part2[:]...))
+	digest := checksum.SHA256.Encode(composite[:])
+	target := filepath.Join(root, bucket, key)
+	if err := WriteSidecar(target, DefaultMetadataSuffix, Sidecar{
+		ETag:              "6f90812654b94fcbf0962a09624fac63-2",
+		Size:              12,
+		ChecksumAlgorithm: string(checksum.SHA256),
+		ChecksumType:      checksum.TypeComposite,
+		ChecksumValue:     digest,
+	}); err != nil {
+		t.Fatalf("write legacy sidecar: %v", err)
+	}
+	head, err := backend.HeadObject(bucket, key)
+	if err != nil {
+		t.Fatalf("head legacy object: %v", err)
+	}
+	if head.ChecksumValue != digest+"-2" {
+		t.Fatalf("legacy checksum = %q, want %q", head.ChecksumValue, digest+"-2")
+	}
+}
+
 func TestFileBackendChecksumBadDigestPreservesExistingObject(t *testing.T) {
 	root := t.TempDir()
 	backend, err := NewFileBackend(root)

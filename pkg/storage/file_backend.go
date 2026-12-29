@@ -351,7 +351,7 @@ func (b *FileBackend) HeadObject(bucket, key string) (ObjectInfo, error) {
 				etag = sidecar.ETag
 				contentType = normalizeSidecarContentType(sidecar, contentType)
 				metadata = cloneStringMap(sidecar.Metadata)
-				checksumAlgorithm, checksumValue, checksumType = sidecar.ChecksumAlgorithm, sidecar.ChecksumValue, sidecar.ChecksumType
+				checksumAlgorithm, checksumValue, checksumType = sidecar.ChecksumAlgorithm, sidecar.objectChecksumValue(), sidecar.ChecksumType
 			}
 			if etag == "" {
 				etag, err = fileMD5(target)
@@ -384,7 +384,7 @@ func (b *FileBackend) HeadObject(bucket, key string) (ObjectInfo, error) {
 			ContentType:       contentType,
 			Metadata:          cloneStringMap(sidecar.Metadata),
 			ChecksumAlgorithm: sidecar.ChecksumAlgorithm,
-			ChecksumValue:     sidecar.ChecksumValue,
+			ChecksumValue:     sidecar.objectChecksumValue(),
 			ChecksumType:      sidecar.ChecksumType,
 		}, nil
 	}
@@ -415,7 +415,7 @@ func (b *FileBackend) HeadObject(bucket, key string) (ObjectInfo, error) {
 			contentType = sidecar.ContentType
 		}
 		metadata = cloneStringMap(sidecar.Metadata)
-		checksumAlgorithm, checksumValue, checksumType = sidecar.ChecksumAlgorithm, sidecar.ChecksumValue, sidecar.ChecksumType
+		checksumAlgorithm, checksumValue, checksumType = sidecar.ChecksumAlgorithm, sidecar.objectChecksumValue(), sidecar.ChecksumType
 	}
 	if etag == "" {
 		etag, err = fileMD5(target)

@@ -3,8 +3,10 @@ package handlers
 import (
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 
+	"github.com/RSJWY/NativeS3-Bridge/pkg/awschunked"
 	"github.com/RSJWY/NativeS3-Bridge/pkg/checksum"
 	"github.com/RSJWY/NativeS3-Bridge/pkg/storage"
 )
@@ -61,38 +63,12 @@ func parseChecksumRequest(r *http.Request) (checksumRequest, error) {
 		}
 	}
 
-	var concreteAlgorithm checksum.Algorithm
-	var concreteValue string
-	for name, values := range r.Header {
-		lower := strings.ToLower(name)
-		if !strings.HasPrefix(lower, "x-amz-checksum-") {
-			continue
-		}
-		if _, isControl := checksumControlHeaders[lower]; isControl {
-			continue
-		}
-		algorithmName := strings.TrimPrefix(lower, "x-amz-checksum-")
-		parsed, ok := checksum.ParseAlgorithm(algorithmName)
-		if !ok {
-			return result, newInvalidRequestError(fmt.Sprintf("Unsupported checksum header %q", name))
-		}
-		if concreteAlgorithm != "" && concreteAlgorithm != parsed {
-			return result, newInvalidRequestError("Multiple checksum headers were provided")
-		}
-		concreteAlgorithm = parsed
-		if len(values) > 0 {
-			concreteValue = strings.TrimSpace(values[0])
-		}
-		if _, err := parsed.Decode(concreteValue); err != nil {
-			return result, &s3HeaderError{
-				code:    "InvalidDigest",
-				message: fmt.Sprintf("The %s checksum value is not valid standard base64 of a %d-byte digest", parsed, parsed.DigestSize()),
-				status:  http.StatusBadRequest,
-			}
-		}
+	concrete, err := parseChecksumValueHeader(r.Header, false)
+	if err != nil {
+		return result, err
 	}
 
-	if sdkAlgorithm != "" && concreteAlgorithm != "" && sdkAlgorithm != concreteAlgorithm {
+	if sdkAlgorithm != "" && concrete.Algorithm != "" && sdkAlgorithm != concrete.Algorithm {
 		return result, newInvalidRequestError("The x-amz-sdk-checksum-algorithm header does not match the supplied checksum header")
 	}
 
@@ -101,7 +77,7 @@ func parseChecksumRequest(r *http.Request) (checksumRequest, error) {
 	var trailerAlgorithm checksum.Algorithm
 	trailerCount := 0
 	if raw := strings.Join(r.Header.Values("x-amz-trailer"), ","); raw != "" {
-		if !requestUsesAwsChunked(r) {
+		if !awschunked.HasDecodedBody(r.Context()) {
 			return result, newInvalidRequestError("x-amz-trailer requires aws-chunked Content-Encoding or a STREAMING-* x-amz-content-sha256 value")
 		}
 		for _, part := range strings.Split(raw, ",") {
@@ -124,19 +100,61 @@ func parseChecksumRequest(r *http.Request) (checksumRequest, error) {
 		if sdkAlgorithm != "" && sdkAlgorithm != trailerAlgorithm {
 			return result, newInvalidRequestError("The x-amz-sdk-checksum-algorithm header does not match the trailer checksum")
 		}
-		if concreteAlgorithm != "" && concreteAlgorithm != trailerAlgorithm {
+		if concrete.Algorithm != "" && concrete.Algorithm != trailerAlgorithm {
 			return result, newInvalidRequestError("The supplied checksum header does not match the trailer checksum")
 		}
 	}
 
 	switch {
-	case concreteAlgorithm != "":
-		result.Algorithm = concreteAlgorithm
-		result.Value = concreteValue
+	case concrete.Algorithm != "":
+		result = concrete
 	case sdkAlgorithm != "":
 		result.Algorithm = sdkAlgorithm
 	case trailerAlgorithm != "":
 		result.Algorithm = trailerAlgorithm
+	}
+	return result, nil
+}
+
+// parseChecksumValueHeader parses the expected digest from a single checksum
+// header. CompleteMultipartUpload also accepts the composite wire format.
+func parseChecksumValueHeader(headers http.Header, allowPartCount bool) (checksumRequest, error) {
+	var result checksumRequest
+	for name, values := range headers {
+		lower := strings.ToLower(name)
+		algorithmName, isChecksum := strings.CutPrefix(lower, "x-amz-checksum-")
+		if !isChecksum {
+			continue
+		}
+		if _, isControl := checksumControlHeaders[lower]; isControl {
+			continue
+		}
+		algorithm, ok := checksum.ParseAlgorithm(algorithmName)
+		if !ok {
+			return checksumRequest{}, newInvalidRequestError(fmt.Sprintf("Unsupported checksum header %q", name))
+		}
+		if result.Algorithm != "" || len(values) != 1 {
+			return checksumRequest{}, newInvalidRequestError("Multiple checksum header values were provided")
+		}
+		value := strings.TrimSpace(values[0])
+		digest := value
+		if allowPartCount {
+			if raw, count, ok := strings.Cut(value, "-"); ok {
+				number, err := strconv.Atoi(count)
+				if err != nil || number < 1 || number > 10000 || strconv.Itoa(number) != count {
+					return checksumRequest{}, storage.ErrInvalidDigest
+				}
+				digest = raw
+			}
+		}
+		if _, err := algorithm.Decode(digest); err != nil {
+			return checksumRequest{}, &s3HeaderError{
+				code:    "InvalidDigest",
+				message: fmt.Sprintf("The %s checksum value is not valid standard base64 of a %d-byte digest", algorithm, algorithm.DigestSize()),
+				status:  http.StatusBadRequest,
+			}
+		}
+		result = checksumRequest{Algorithm: algorithm, Value: value}
 	}
 	return result, nil
 }
@@ -188,24 +206,5 @@ func writeObjectChecksumHeaders(w http.ResponseWriter, r *http.Request, info sto
 	w.Header().Set(algorithm.HeaderName(), info.ChecksumValue)
 	if info.ChecksumType != "" {
 		w.Header().Set("x-amz-checksum-type", info.ChecksumType)
-	}
-}
-
-// requestUsesAwsChunked mirrors the server middleware's detection so a
-// declared trailer checksum is rejected instead of silently ignored when the
-// body is not actually aws-chunked.
-func requestUsesAwsChunked(r *http.Request) bool {
-	for _, value := range strings.Split(r.Header.Get("Content-Encoding"), ",") {
-		if strings.EqualFold(strings.TrimSpace(value), "aws-chunked") {
-			return true
-		}
-	}
-	switch r.Header.Get("x-amz-content-sha256") {
-	case "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
-		"STREAMING-UNSIGNED-PAYLOAD-TRAILER",
-		"STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER":
-		return true
-	default:
-		return false
 	}
 }

@@ -85,15 +85,15 @@ func (h *MultipartHandler) UploadPart(w http.ResponseWriter, r *http.Request, bu
 		writeMultipartStorageError(w, err, r.URL.Path)
 		return
 	}
-	etag, checksumValue, err := h.store.UploadPartWithChecksum(uploadID, partNumber, r.Body, string(requestedChecksum.Algorithm), requestedChecksum.Value)
+	part, err := h.store.StorePart(uploadID, partNumber, r.Body, string(requestedChecksum.Algorithm), requestedChecksum.Value)
 	if err != nil {
 		writeMultipartStorageError(w, err, r.URL.Path)
 		return
 	}
 	SetStandardHeaders(w)
-	w.Header().Set("ETag", quoteETag(etag))
-	if requestedChecksum.Algorithm != "" && checksumValue != "" {
-		w.Header().Set(requestedChecksum.Algorithm.HeaderName(), checksumValue)
+	w.Header().Set("ETag", quoteETag(part.ETag))
+	if part.ChecksumValue != "" {
+		w.Header().Set(checksum.Algorithm(part.ChecksumAlgorithm).HeaderName(), part.ChecksumValue)
 	}
 	w.WriteHeader(http.StatusOK)
 }
@@ -101,6 +101,16 @@ func (h *MultipartHandler) UploadPart(w http.ResponseWriter, r *http.Request, bu
 func (h *MultipartHandler) Complete(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	unlock := lockTelemetryObject(h.telemetry, bucket, key)
 	defer unlock()
+	expected, err := parseChecksumValueHeader(r.Header, true)
+	if err != nil {
+		writeMultipartStorageError(w, err, r.URL.Path)
+		return
+	}
+	checksumType := strings.ToUpper(strings.TrimSpace(r.Header.Get("x-amz-checksum-type")))
+	if checksumType != "" && !checksum.ValidType(checksumType) {
+		writeMultipartStorageError(w, storage.ErrInvalidRequest, r.URL.Path)
+		return
+	}
 	var req completeMultipartUploadRequest
 	if err := xml.NewDecoder(r.Body).Decode(&req); err != nil {
 		WriteS3Error(w, "InvalidArgument", http.StatusBadRequest, r.URL.Path)
@@ -177,7 +187,11 @@ func (h *MultipartHandler) Complete(w http.ResponseWriter, r *http.Request, buck
 			}
 		}()
 	}
-	info, err := h.store.Complete(uploadID, parts)
+	info, err := h.store.CompleteWithChecksum(uploadID, parts, storage.MultipartChecksum{
+		Algorithm: expected.Algorithm,
+		Value:     expected.Value,
+		Type:      checksumType,
+	})
 	if err != nil {
 		writeMultipartStorageError(w, err, r.URL.Path)
 		return

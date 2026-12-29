@@ -122,13 +122,18 @@ func (h *ObjectHandler) Copy(w http.ResponseWriter, r *http.Request, bucket, key
 		metadata = extractUserMetadata(r.Header)
 	}
 
-	rc, _, err := h.backend.GetObject(srcBucket, srcKey, nil)
+	rc, source, err := h.backend.GetObject(srcBucket, srcKey, nil)
 	if err != nil {
 		writeStorageError(w, err, r.URL.Path)
 		return
 	}
 	defer rc.Close()
 
+	if copyChecksum.Algorithm == "" {
+		// CopyObject produces a single-part object, so recompute the checksum
+		// using the source algorithm even when the source was multipart.
+		copyChecksum.Algorithm, _ = checksum.ParseAlgorithm(source.ChecksumAlgorithm)
+	}
 	putOptions := storage.PutObjectOptions{ContentType: contentType, Metadata: metadata}
 	if copyChecksum.Algorithm != "" {
 		putOptions.ChecksumAlgorithm = string(copyChecksum.Algorithm)

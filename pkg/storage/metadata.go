@@ -5,7 +5,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
+
+	"github.com/RSJWY/NativeS3-Bridge/pkg/checksum"
 )
 
 const DefaultMetadataSuffix = ".s3meta"
@@ -22,6 +25,19 @@ type Sidecar struct {
 	ChecksumAlgorithm string `json:"checksum_algorithm,omitempty"`
 	ChecksumValue     string `json:"checksum_value,omitempty"`
 	ChecksumType      string `json:"checksum_type,omitempty"`
+}
+
+func (s Sidecar) objectChecksumValue() string {
+	if s.ChecksumType != checksum.TypeComposite || s.ChecksumValue == "" || strings.Contains(s.ChecksumValue, "-") {
+		return s.ChecksumValue
+	}
+	// Older sidecars stored the bare composite digest. Recover the part count
+	// from the multipart ETag when available. Old directory markers did not
+	// retain the count, so their composite checksum cannot be sent to clients.
+	if _, count, ok := strings.Cut(s.ETag, "-"); ok {
+		return s.ChecksumValue + "-" + count
+	}
+	return ""
 }
 
 func WriteSidecar(objPath, suffix string, s Sidecar) error {

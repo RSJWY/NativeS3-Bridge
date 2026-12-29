@@ -76,7 +76,7 @@ aws $EP s3api delete-object --bucket mybucket --key docs/readme.txt
 
 ### 条件请求
 
-- `If-Match`：当前对象不存在或 ETag 不匹配（支持逗号分隔多值、`*`）时，GET/HEAD/PUT/DELETE 返回 `412 PreconditionFailed`，不执行读/写/删。
+- `If-Match`：当前对象不存在或 ETag 不匹配（强比较，支持逗号分隔多值、`*`）时，GET/HEAD/PUT/DELETE 返回 `412 PreconditionFailed`，不执行读/写/删。
 - `If-None-Match`：GET/HEAD 命中当前 ETag（或 `*` 且对象存在）返回 `304 Not Modified`（无 body，带 `ETag`）；PUT/DELETE 条件不满足返回 `412`。
 - `If-Modified-Since` / `If-Unmodified-Since` 按 HTTP/S3 规则处理，优先级低于 `If-Match` / `If-None-Match`。
 - 条件判断与对象写入/删除在同一个按 key 分片的进程内锁内完成；并发 PUT 的 `If-None-Match: *` / `If-Match` 只有一方成功。
@@ -89,7 +89,8 @@ aws $EP s3api delete-object --bucket mybucket --key docs/readme.txt
 - 校验和（算法、Base64 值、`FULL_OBJECT`/`COMPOSITE`）持久化在 `.s3meta` sidecar 中，重启不丢；旧对象没有校验和时响应头省略，不报错。
 - `HeadObject` / `GetObject` 带 `x-amz-checksum-mode: ENABLED`（大小写不敏感）且对象有已存校验和时返回 `x-amz-checksum-<algo>` 与 `x-amz-checksum-type`；带 `Range` 的 `206` 响应不返回全对象校验和头。
 - `Content-MD5`：Base64/长度不合法返回 `InvalidDigest`，16 字节合法但内容不符返回 `BadDigest`。
-- Multipart：`CreateMultipartUpload` 解析 `x-amz-checksum-algorithm` / `x-amz-checksum-type` 并记入会话；`UploadPart` 校验并保存分片摘要、响应头回传；`CompleteMultipartUpload` 核对 XML 中各分片声明的 `Checksum*` 字段，按类型计算对象级校验和并在 XML 返回 `Checksum*` 与 `ChecksumType`（`COMPOSITE`：按 PartNumber 升序拼接各分片原始摘要后再用同算法哈希；`FULL_OBJECT`：对最终完整对象字节计算）。`ETag` 与校验和互不混写。
+- Multipart：`CreateMultipartUpload` 将校验和算法和类型记入会话，`UploadPart` 校验、保存并回传分片摘要。`CompleteMultipartUpload` 核对 XML 中声明的分片校验和，以及请求头中提供的对象级校验和与类型，通过后才发布对象。`COMPOSITE` 按分片编号拼接原始摘要后再用同一算法计算，响应值在 Base64 摘要后带 `-分片数` 后缀。`FULL_OBJECT` 对完整对象字节计算。
+- `CopyObject` 默认沿用源对象的校验和算法，按目标对象的完整内容计算校验和。可通过 `x-amz-checksum-algorithm` 指定算法。
 - `GetObjectAttributes`（`GET /{bucket}/{key}?attributes`）：属性列表来自请求头 `x-amz-object-attributes`，只返回被请求的 `ETag`、`ObjectSize`、`StorageClass`、`Checksum` 子字段；缺失或未知属性返回 `400 InvalidRequest`。
 
 ### aws-chunked 流式上传

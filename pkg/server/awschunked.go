@@ -78,7 +78,7 @@ func AwsChunked(next http.Handler) http.Handler {
 			r.ContentLength = -1
 		}
 		r.Header.Set("Content-Encoding", stripAwsChunkedEncoding(r.Header.Get("Content-Encoding")))
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r.WithContext(awschunked.WithDecodedBody(r.Context())))
 	})
 }
 

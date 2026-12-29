@@ -198,6 +198,11 @@ func (h *ObjectHandler) Get(w http.ResponseWriter, r *http.Request, bucket, key 
 	// download cannot block other mutations of the same key.
 	unlock := lockObjectKey(bucket, key)
 	rc, info, err := h.backend.GetObject(bucket, key, rng)
+	rangeUnsatisfiable := errors.Is(err, storage.ErrInvalidRange) && rng != nil
+	if rangeUnsatisfiable {
+		// An unsatisfiable range matters only after preconditions pass.
+		rc, info, err = h.backend.GetObject(bucket, key, nil)
+	}
 	if err != nil {
 		// If-Match (including "*") on a missing object is a failed
 		// precondition, not a plain 404.
@@ -216,6 +221,12 @@ func (h *ObjectHandler) Get(w http.ResponseWriter, r *http.Request, bucket, key 
 		_ = rc.Close()
 		unlock()
 		writeConditionOutcome(w, r, &info, outcome)
+		return
+	}
+	if rangeUnsatisfiable {
+		_ = rc.Close()
+		unlock()
+		writeStorageError(w, storage.ErrInvalidRange, r.URL.Path)
 		return
 	}
 
