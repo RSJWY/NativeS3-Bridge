@@ -142,6 +142,14 @@ jobs:
       - name: Verify distribution contracts
         run: bash scripts/test-distribution-contract.sh
 
+      - name: Upload the embedded admin UI
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-admin-ui
+          path: pkg/webadmin/ui/dist/
+          if-no-files-found: error
+          retention-days: 7
+
   e2e:
     name: Panel/Node end-to-end release gate
     needs: [prepare, quality]
@@ -201,20 +209,11 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.sha }}
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
+      - name: Download the embedded admin UI
+        uses: actions/download-artifact@v8
         with:
-          node-version: "18"
-          cache: npm
-          cache-dependency-path: pkg/webadmin/ui/package-lock.json
-
-      - name: Build embedded admin UI
-        working-directory: pkg/webadmin/ui
-        env:
-          APP_VERSION: ${{ needs.prepare.outputs.tag }}
-        run: |
-          npm ci
-          npm run build
+          name: release-admin-ui
+          path: pkg/webadmin/ui/dist/
 
       - name: Set up Go
         uses: actions/setup-go@v6
